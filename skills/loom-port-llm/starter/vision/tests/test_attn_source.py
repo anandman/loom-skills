@@ -12,7 +12,7 @@ import encoder as E
 class AttentionSourceTests(unittest.TestCase):
     def test_inkling_full_attention_tiles_queries_and_uses_mma(self):
         name, source = G.attention(64, 16, 1024, 0, 0, 0, 0.125)
-        self.assertEqual(name, "v_attn_64x16_s1024_0_0_0")
+        self.assertEqual(name, "v_attn_64x16_s1024_0_0_0_kv16")
         self.assertIn("vector.mma", source)
         self.assertIn("%cQT = index.constant 64 : index", source)
         self.assertIn("%qtiles = index.div %qceil, %cQT : index", source)
@@ -48,7 +48,7 @@ class AttentionSourceTests(unittest.TestCase):
                     for name, _, args in plan.ops if "attn_pack" in name or name.startswith("v_attn_")]
         self.assertEqual(attn_ops, [
             ("v_attn_pack_kv_f16_1024", ["k", "v", "k16", "v16"]),
-            ("v_attn_64x16_s1024_0_0_0", ["q", "k16", "v16", "o"]),
+            ("v_attn_64x16_s1024_0_0_0_kv16", ["q", "k16", "v16", "o"]),
         ])
         self.assertEqual(E.buffer_exprs(config)["k16"], ("Tp", 1024, 2))
         self.assertEqual(E.buffer_exprs(config)["v16"], ("Tp", 1024, 2))

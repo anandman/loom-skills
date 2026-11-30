@@ -1055,7 +1055,7 @@ def attention(D, NH, S, OQ, OK, OV, scale, window=0, order="raster"):
     G = D // VW
     name = f"v_attn_{D}x{NH}_s{S}_{OQ}_{OK}_{OV}" + (f"_w{window}" if window else "") + ("_" + order if window else "")
     if (D, NH, S, OQ, OK, OV, window) == (64, 16, 1024, 0, 0, 0, 0):
-        return _attention_flash64(name, scale)
+        return _attention_flash64(name + "_kv16", scale)
     L = [T('''kernel.def export("$NAME") @$NAME(%tokens: index) {
   %c1 = index.constant 1 : index
   %c32 = index.constant 32 : index

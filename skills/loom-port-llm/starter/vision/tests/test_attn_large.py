@@ -3,8 +3,9 @@
 Usage: python test_attn_large.py prepare DIR
        python test_attn_large.py check DIR
 
-The GPU commands run separately on DIR/large.loom and DIR/bench.loom. Keeping
-them separate lets a timed dispatch exclude output readback and NumPy work.
+The GPU commands run separately on DIR/large.loom, DIR/bench.loom, and
+DIR/pack_bench.loom. Keeping them separate lets timed dispatches exclude
+output readback and NumPy work.
 """
 
 import json
@@ -58,9 +59,22 @@ def case_source(tokens, capture):
         for x in ("k16", "v16"):
             lines.append(f'  %{x} = check.file.read.npy path("{x}_{tokens}.npy") : tensor<{tokens}x{WIDTH}xf16>')
     lines += [f"  %o = check.generate.fill value(0.0) : tensor<{tokens}x{WIDTH}xf32>",
-              f"  kernel.launch @v_attn_64x16_s1024_0_0_0[%t](%t, %gw, %q, %k16, %v16, %o) : [index](index, index, tensor<{tokens}x{WIDTH}xf32>, tensor<{tokens}x{WIDTH}xf16>, tensor<{tokens}x{WIDTH}xf16>, tensor<{tokens}x{WIDTH}xf32>)"]
+              f"  kernel.launch @v_attn_64x16_s1024_0_0_0_kv16[%t](%t, %gw, %q, %k16, %v16, %o) : [index](index, index, tensor<{tokens}x{WIDTH}xf32>, tensor<{tokens}x{WIDTH}xf16>, tensor<{tokens}x{WIDTH}xf16>, tensor<{tokens}x{WIDTH}xf32>)"]
     if capture:
         lines.append(f'  check.file.write.npy value(%o) path("got_{tokens}.npy") mode(always) : tensor<{tokens}x{WIDTH}xf32>')
+    lines += ["  check.return", "}"]
+    return "\n".join(lines) + "\n"
+
+
+def pack_case_source(tokens):
+    name = f"pack_kv_{tokens}"
+    lines = [f"check.case public @{name} {{",
+             f"  %t = check.literal value({tokens}) : index"]
+    for x in ("k", "v"):
+        lines.append(f'  %{x} = check.file.read.npy path("{x}_{tokens}.npy") : tensor<{tokens}x{WIDTH}xf32>')
+    for x in ("k16", "v16"):
+        lines.append(f"  %{x} = check.generate.fill value(0.0) : tensor<{tokens}x{WIDTH}xf16>")
+    lines.append(f"  kernel.launch @v_attn_pack_kv_f16_1024[%t](%t, %k, %v, %k16, %v16) : [index](index, tensor<{tokens}x{WIDTH}xf32>, tensor<{tokens}x{WIDTH}xf32>, tensor<{tokens}x{WIDTH}xf16>, tensor<{tokens}x{WIDTH}xf16>)")
     lines += ["  check.return", "}"]
     return "\n".join(lines) + "\n"
 
@@ -73,6 +87,8 @@ def prepare(directory):
         f.write(kernel + "\n" + pack + "\n" + "\n".join(case_source(t, True) for t in SIZES))
     with open(os.path.join(directory, "bench.loom"), "w") as f:
         f.write(kernel + "\n" + "\n".join(case_source(t, False) + f"check.benchmark<@large_attn_{t}> @attn_{t}_bm\n" for t in SIZES))
+    with open(os.path.join(directory, "pack_bench.loom"), "w") as f:
+        f.write(pack + "\n" + "\n".join(pack_case_source(t) + f"check.benchmark<@pack_kv_{t}> @pack_{t}_bm\n" for t in SIZES))
     for tokens in SIZES:
         rng = np.random.default_rng(1000 + tokens)
         q, k, v = (rng.standard_normal((tokens, WIDTH)).astype(np.float32) for _ in range(3))
