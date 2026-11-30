@@ -11,7 +11,7 @@ import encoder as E
 
 class AttentionSourceTests(unittest.TestCase):
     def test_inkling_full_attention_tiles_queries_and_uses_mma(self):
-        name, source = G.attention(64, 16, 1024, 0, 0, 0, 0.125)
+        name, source = G.attention(64, 16, 1024, 0, 0, 0, 0.125, packed_kv=True)
         self.assertEqual(name, "v_attn_64x16_s1024_0_0_0_kv16")
         self.assertIn("vector.mma", source)
         self.assertIn("%cQT = index.constant 64 : index", source)
@@ -32,6 +32,12 @@ class AttentionSourceTests(unittest.TestCase):
         self.assertIn("view<[%tokens]x1024xf32>", source)
         self.assertIn("view<[%tokens]x1024xf16>", source)
         self.assertIn("%kh = vector.fptrunc %kf", source)
+
+    def test_unpacked_target_shape_keeps_f32_wave_kernel(self):
+        name, source = G.attention(64, 16, 1024, 0, 0, 0, 0.125)
+        self.assertEqual(name, "v_attn_64x16_s1024_0_0_0")
+        self.assertIn("view<[%tokens]x1024xf32>", source)
+        self.assertNotIn("vector.mma", source)
 
     def test_encoder_packs_final_kv_before_attention(self):
         base = "v.blk.0."

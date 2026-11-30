@@ -134,13 +134,14 @@ def build(c):
             norm("v", "v", "T*NH", D, "rms")
             for buf in ("q", "k"):
                 rk = p.k(G.rope("gemma_halves", D, NH, E, 0, order)); p.launch(rk, [S("T")], [S("T"), S("gw"), B(buf)])
-            if (D, NH, E) == (64, 16, 1024):
+            packed_kv = (D, NH, E) == (64, 16, 1024)
+            if packed_kv:
                 pack = p.k(G.attention_pack_kv_f16())
                 p.launch(pack, [S("T")], [S("T"), B("k"), B("v"), B("k16"), B("v16")])
                 kbuf, vbuf = "k16", "v16"
             else:
                 kbuf, vbuf = "k", "v"
-            ak = p.k(G.attention(D, NH, E, 0, 0, 0, scale)); p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B(kbuf), B(vbuf), B("o")])
+            ak = p.k(G.attention(D, NH, E, 0, 0, 0, scale, packed_kv=packed_kv)); p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B(kbuf), B(vbuf), B("o")])
             lin("o", E, E, b + "attn_out.weight", "a", "T", clamp_pref=b + "attn_out")
             norm("a", "a", "T", E, "rmsw", b + "attn_post_norm.weight"); add("h", "a", "T", E)
             norm("h", "x", "T", E, "rmsw", b + "ln2.weight")

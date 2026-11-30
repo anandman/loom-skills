@@ -81,7 +81,7 @@ def pack_case_source(tokens):
 
 def prepare(directory):
     os.makedirs(directory, exist_ok=True)
-    _, kernel = G.attention(DIM, HEADS, WIDTH, 0, 0, 0, SCALE)
+    _, kernel = G.attention(DIM, HEADS, WIDTH, 0, 0, 0, SCALE, packed_kv=True)
     _, pack = G.attention_pack_kv_f16()
     with open(os.path.join(directory, "large.loom"), "w") as f:
         f.write(kernel + "\n" + pack + "\n" + "\n".join(case_source(t, True) for t in SIZES))

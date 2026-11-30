@@ -1046,14 +1046,15 @@ def _attention_flash64(name, scale):
     return name, "\n".join(L) + "\n"
 
 # ---- attention: one 32-lane wave per (query, head); online softmax over all (or same-window) keys ----
-def attention(D, NH, S, OQ, OK, OV, scale, window=0, order="raster"):
-    """o[t, h*D:(h+1)*D] = softmax(q_t . k_j * scale) v_j over keys j (window > 0: same window x window patch block)."""
+def attention(D, NH, S, OQ, OK, OV, scale, window=0, order="raster", packed_kv=False):
+    """Emit attention; packed_kv opts into F16 K/V for the tested full-attention shape."""
     # q/k/v rows are read in VW-wide chunks: 32 when the head size allows, else 8 (Qwen3-VL/Qwen3.8 encoders: D = 72)
     VW = 32 if D % 32 == 0 else 8
     assert D % VW == 0, f"vision head_dim {D} must be a multiple of 8"
     G = D // VW
     name = f"v_attn_{D}x{NH}_s{S}_{OQ}_{OK}_{OV}" + (f"_w{window}" if window else "") + ("_" + order if window else "")
-    if (D, NH, S, OQ, OK, OV, window) == (64, 16, 1024, 0, 0, 0, 0):
+    if packed_kv:
+        assert (D, NH, S, OQ, OK, OV, window) == (64, 16, 1024, 0, 0, 0, 0)
         return _attention_flash64(name + "_kv16", scale)
     L = [T('''kernel.def export("$NAME") @$NAME(%tokens: index) {
   %c1 = index.constant 1 : index

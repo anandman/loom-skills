@@ -42,7 +42,7 @@ for D, NH, S, offs, scale, win, gh, gw in [(64, 12, 768, (0, 0, 0), 1.0, 0, 7, 9
     cases.append(c)
 # The flash path owns four 16-query waves and four 16-key fragments per key tile.
 # Boundary counts exercise live/dead lanes and partly filled key and query tiles.
-nm, s = G.attention(64, 16, 1024, 0, 0, 0, 0.125); src.append(s)
+nm, s = G.attention(64, 16, 1024, 0, 0, 0, 0.125, packed_kv=True); src.append(s)
 pack_nm, pack_src = G.attention_pack_kv_f16(); src.append(pack_src)
 for n in (15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255):
     for alias in ((False, True) if n == 33 else (False,)):
