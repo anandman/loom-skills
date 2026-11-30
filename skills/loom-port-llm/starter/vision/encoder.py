@@ -72,7 +72,7 @@ def fmt_of(c, name):
 class Plan:
     """Ordered launches over named buffers. Buffers: dict name -> (rows_expr, width, dtype). Weights by tensor name."""
     def __init__(s, c):
-        s.c = c; s.kernels = {}; s.ops = []
+        s.c = c; s.kernels = {}; s.ops = []; s.rdna4_fallbacks = {}
     def k(s, made):
         name, src = made; s.kernels[name] = src; return name
     def launch(s, kern, grid, args):
@@ -136,12 +136,17 @@ def build(c):
                 rk = p.k(G.rope("gemma_halves", D, NH, E, 0, order)); p.launch(rk, [S("T")], [S("T"), S("gw"), B(buf)])
             packed_kv = (D, NH, E) == (64, 16, 1024)
             if packed_kv:
+                fallback = p.k(G.attention(D, NH, E, 0, 0, 0, scale))
+                group_start = len(p.ops)
                 pack = p.k(G.attention_pack_kv_f16())
                 p.launch(pack, [S("T")], [S("T"), B("k"), B("v"), B("k16"), B("v16")])
                 kbuf, vbuf = "k16", "v16"
             else:
                 kbuf, vbuf = "k", "v"
             ak = p.k(G.attention(D, NH, E, 0, 0, 0, scale, packed_kv=packed_kv)); p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B(kbuf), B(vbuf), B("o")])
+            if packed_kv:
+                p.rdna4_fallbacks[group_start] = (len(p.ops),
+                    (fallback, [S("T")], [S("T"), S("gw"), B("q"), B("k"), B("v"), B("o")]))
             lin("o", E, E, b + "attn_out.weight", "a", "T", clamp_pref=b + "attn_out")
             norm("a", "a", "T", E, "rmsw", b + "attn_post_norm.weight"); add("h", "a", "T", E)
             norm("h", "x", "T", E, "rmsw", b + "ln2.weight")
