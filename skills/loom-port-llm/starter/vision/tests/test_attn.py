@@ -37,7 +37,25 @@ for D, NH, S, offs, scale, win, gh, gw in [(64, 12, 768, (0, 0, 0), 1.0, 0, 7, 9
     ref = np.concatenate([attn_ref(q[:, offs[0] + h * D: offs[0] + (h + 1) * D], k[:, offs[1] + h * D: offs[1] + (h + 1) * D], v[:, offs[2] + h * D: offs[2] + (h + 1) * D], scale, mask) for h in range(NH)], 1)
     c = V.Case(f"t_{nm}", d); tn = c.lit(n); g = c.lit(gw); qa = c.arr(q)
     ka, va = (c.arr(k), c.arr(v)) if sep else (qa, qa); o = c.out((n, E))
-    c.launch(nm, [tn], [tn, g, qa, ka, va, o]); c.expect(o, ref, 1e-4, 1e-3); cases.append(c)
+    c.launch(nm, [tn], [tn, g, qa, ka, va, o]); c.expect(o, ref, 1e-4, 1e-3)
+    c.lines.append(f'  check.file.write.npy value({o[0]}) path("got_{c.name}.npy") mode(always) : {o[1]}')
+    cases.append(c)
+# The flash path owns eight 16-query waves and four 16-key fragments per key tile.
+# Boundary counts exercise live/dead lanes and partly filled key and query tiles.
+nm, s = G.attention(64, 16, 1024, 0, 0, 0, 0.125); src.append(s)
+for n in (15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255):
+    for alias in ((False, True) if n == 33 else (False,)):
+        if alias: q = k = v = rng.standard_normal((n, 1024)).astype(np.float32)
+        else: q, k, v = (rng.standard_normal((n, 1024)).astype(np.float32) for _ in range(3))
+        ref = np.concatenate([attn_ref(q[:, h * 64:(h + 1) * 64], k[:, h * 64:(h + 1) * 64],
+                                       v[:, h * 64:(h + 1) * 64], 0.125) for h in range(16)], 1)
+        c = V.Case(f"t_flash64_{n}_{'alias' if alias else 'separate'}", d)
+        tn = c.lit(n); g = c.lit(max(1, n)); qa = c.arr(q)
+        ka, va = (qa, qa) if alias else (c.arr(k), c.arr(v))
+        out = c.out((n, 1024)); c.launch(nm, [tn], [tn, g, qa, ka, va, out])
+        c.expect(out, ref, 3e-3, 3e-3)
+        c.lines.append(f'  check.file.write.npy value({out[0]}) path("got_{c.name}.npy") mode(always) : {out[1]}')
+        cases.append(c)
 E = 128; nm, s = G.avgpool(E, 3, math.sqrt(E)); src.append(s); gh, gw = 6, 9; x = rng.standard_normal((gh * gw, E)).astype(np.float32)
 ref = x.reshape(2, 3, 3, 3, E).mean((1, 3)).reshape(-1, E) * math.sqrt(E)
 c = V.Case(f"t_{nm}", d); on = c.lit(6); g = c.lit(gw); tn = c.lit(gh * gw); y = c.out((6, E)); c.launch(nm, [on], [on, g, tn, c.arr(x), y]); c.expect(y, ref, 1e-4, 1e-4); cases.append(c)
