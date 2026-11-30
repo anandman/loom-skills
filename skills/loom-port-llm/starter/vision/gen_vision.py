@@ -847,10 +847,9 @@ def attention_pack_kv_f16():
 ''', NAME=name, MAXROWS=MAXROWS)
     return name, src
 
-def _attention_flash64(name, scale, query_tile=64, key_tile=64):
-    """Cooperating 16-query waves reuse a K/V tile staged once per workgroup."""
-    assert query_tile in (16, 64, 128) and key_tile in (32, 64)
-    assert query_tile * 2 >= key_tile
+def _attention_flash64(name, scale):
+    """Four 16-query waves reuse a 64-key K/V tile staged once per workgroup."""
+    query_tile, key_tile = 64, 64
     waves = query_tile // 16
     workitems = waves * 32
     key_blocks = key_tile // 16
