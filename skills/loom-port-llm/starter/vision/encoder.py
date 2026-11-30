@@ -134,7 +134,13 @@ def build(c):
             norm("v", "v", "T*NH", D, "rms")
             for buf in ("q", "k"):
                 rk = p.k(G.rope("gemma_halves", D, NH, E, 0, order)); p.launch(rk, [S("T")], [S("T"), S("gw"), B(buf)])
-            ak = p.k(G.attention(D, NH, E, 0, 0, 0, scale)); p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("k"), B("v"), B("o")])
+            if (D, NH, E) == (64, 16, 1024):
+                pack = p.k(G.attention_pack_kv_f16())
+                p.launch(pack, [S("T")], [S("T"), B("k"), B("v"), B("k16"), B("v16")])
+                kbuf, vbuf = "k16", "v16"
+            else:
+                kbuf, vbuf = "k", "v"
+            ak = p.k(G.attention(D, NH, E, 0, 0, 0, scale)); p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B(kbuf), B(vbuf), B("o")])
             lin("o", E, E, b + "attn_out.weight", "a", "T", clamp_pref=b + "attn_out")
             norm("a", "a", "T", E, "rmsw", b + "attn_post_norm.weight"); add("h", "a", "T", E)
             norm("h", "x", "T", E, "rmsw", b + "ln2.weight")
@@ -213,6 +219,8 @@ def buffer_exprs(c):
     b = dict(h=("Tp", E, 4), x=("Tp", xw, 4), q=("Tp", 3 * E, 4), k=("Tp", E, 4), v=("Tp", E, 4), o=("Tp", E, 4), a=("Tp", E, 4),
              f=("Tp", FF, 4), g=("Tp", FF, 4), xs=("Tp", wide, 4), x16=("Tp", wide, 2), sc=("Tp", 2, 4),
              m_in=("Mp", E * c["merge"] ** 2, 4), m1=("Mp", hid, 4), m2=("Mp", hid, 4), out=("Mp", c.get("out_row", c["out"]), 4))
+    if c["family"] == "gemma4v" and (c["D"], c["NH"], E) == (64, 16, 1024):
+        b.update(k16=("Tp", E, 2), v16=("Tp", E, 2))
     if c.get("deepstack"):   # one projection's rows before they are placed in the wide output row
         b["dso"] = ("Mp", c["out"], 4)
     return b

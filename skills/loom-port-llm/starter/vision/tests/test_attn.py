@@ -40,9 +40,10 @@ for D, NH, S, offs, scale, win, gh, gw in [(64, 12, 768, (0, 0, 0), 1.0, 0, 7, 9
     c.launch(nm, [tn], [tn, g, qa, ka, va, o]); c.expect(o, ref, 1e-4, 1e-3)
     c.lines.append(f'  check.file.write.npy value({o[0]}) path("got_{c.name}.npy") mode(always) : {o[1]}')
     cases.append(c)
-# The flash path owns eight 16-query waves and four 16-key fragments per key tile.
+# The flash path owns four 16-query waves and four 16-key fragments per key tile.
 # Boundary counts exercise live/dead lanes and partly filled key and query tiles.
 nm, s = G.attention(64, 16, 1024, 0, 0, 0, 0.125); src.append(s)
+pack_nm, pack_src = G.attention_pack_kv_f16(); src.append(pack_src)
 for n in (15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255):
     for alias in ((False, True) if n == 33 else (False,)):
         if alias: q = k = v = rng.standard_normal((n, 1024)).astype(np.float32)
@@ -52,7 +53,9 @@ for n in (15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255):
         c = V.Case(f"t_flash64_{n}_{'alias' if alias else 'separate'}", d)
         tn = c.lit(n); g = c.lit(max(1, n)); qa = c.arr(q)
         ka, va = (qa, qa) if alias else (c.arr(k), c.arr(v))
-        out = c.out((n, 1024)); c.launch(nm, [tn], [tn, g, qa, ka, va, out])
+        k16, v16 = c.out((n, 1024), "f16"), c.out((n, 1024), "f16")
+        c.launch(pack_nm, [tn], [tn, ka, va, k16, v16])
+        out = c.out((n, 1024)); c.launch(nm, [tn], [tn, g, qa, k16, v16, out])
         c.expect(out, ref, 3e-3, 3e-3)
         c.lines.append(f'  check.file.write.npy value({out[0]}) path("got_{c.name}.npy") mode(always) : {out[1]}')
         cases.append(c)

@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gen_vision as G
+import encoder as E
 
 
 class AttentionSourceTests(unittest.TestCase):
@@ -13,15 +14,44 @@ class AttentionSourceTests(unittest.TestCase):
         name, source = G.attention(64, 16, 1024, 0, 0, 0, 0.125)
         self.assertEqual(name, "v_attn_64x16_s1024_0_0_0")
         self.assertIn("vector.mma", source)
-        self.assertIn("%cQT = index.constant 128 : index", source)
+        self.assertIn("%cQT = index.constant 64 : index", source)
         self.assertIn("%qtiles = index.div %qceil, %cQT : index", source)
-        self.assertIn("%cWI = index.constant 256 : index", source)
+        self.assertIn("%cWI = index.constant 128 : index", source)
         self.assertIn("workgroup_size(%cWI, %c1, %c1)", source)
         self.assertIn("%cKT = index.constant 64 : index", source)
         self.assertIn("%key_tiles = index.div %key_ceiling, %cKT : index", source)
         self.assertIn("scf.if %stage", source)
+        self.assertIn("%kv = buffer.view %k[%zero] : buffer -> view<[%tokens]x1024xf16>", source)
+        self.assertIn("%vv = buffer.view %v[%zero] : buffer -> view<[%tokens]x1024xf16>", source)
         self.assertRegex(source, r"kernel\.launch\.config workgroups\(%qtiles, %heads, %c1\)")
         self.assertRegex(source, r"launch\(%tokens_arg: index, %gw_arg: index, %q: buffer, %k: buffer, %v: buffer, %o: buffer\)")
+
+    def test_kv_pack_converts_once_from_f32_to_f16(self):
+        name, source = G.attention_pack_kv_f16()
+        self.assertEqual(name, "v_attn_pack_kv_f16_1024")
+        self.assertIn("view<[%tokens]x1024xf32>", source)
+        self.assertIn("view<[%tokens]x1024xf16>", source)
+        self.assertIn("%kh = vector.fptrunc %kf", source)
+
+    def test_encoder_packs_final_kv_before_attention(self):
+        base = "v.blk.0."
+        names = ["v.patch_embd.weight", "v.position_embd.weight", "mm.input_projection.weight"]
+        names += [base + n + ".weight" for n in (
+            "ln1", "attn_q", "attn_k", "attn_v", "attn_q_norm", "attn_k_norm",
+            "attn_out", "attn_post_norm", "ln2", "ffn_gate", "ffn_up", "ffn_down")]
+        config = dict(family="gemma4v", E=1024, NH=16, D=64, ffn=4096,
+                      patch=14, eps=1e-6, out=2048, out_row=2048, layers=1,
+                      merge=3, pos_n=64, mean=[0.5] * 3, std=[0.5] * 3,
+                      deepstack=[], tensors={n: dict(type="F16", shape=[1024, 1024]) for n in names})
+        plan = E.build(config)
+        attn_ops = [(name, [arg[1] for arg in args if arg[0] == "B"])
+                    for name, _, args in plan.ops if "attn_pack" in name or name.startswith("v_attn_")]
+        self.assertEqual(attn_ops, [
+            ("v_attn_pack_kv_f16_1024", ["k", "v", "k16", "v16"]),
+            ("v_attn_64x16_s1024_0_0_0", ["q", "k16", "v16", "o"]),
+        ])
+        self.assertEqual(E.buffer_exprs(config)["k16"], ("Tp", 1024, 2))
+        self.assertEqual(E.buffer_exprs(config)["v16"], ("Tp", 1024, 2))
 
     def test_other_shapes_keep_the_wave_kernel(self):
         for args in ((72, 16, 1152, 0, "raster"), (96, 4, 384, 4, "raster")):

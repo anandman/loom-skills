@@ -816,7 +816,38 @@ $PAIR
     return name, src
 
 # ---- attention: full 64-dim flash path; wave fallback for other shapes/windows ----
-def _attention_flash64(name, scale, query_tile=128, key_tile=64):
+def attention_pack_kv_f16():
+    """Convert finalized K/V rows once before the flash kernel reuses them."""
+    name = "v_attn_pack_kv_f16_1024"
+    src = T('''kernel.def export("$NAME") @$NAME(%tokens: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%tokens, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%tokens_arg: index, %k: buffer, %v: buffer, %k16: buffer, %v16: buffer) {
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, $MAXROWS)] : index
+  %row_id = kernel.workgroup.id<x> : index
+  %row = index.assume %row_id [lt(%row_id, %tokens)] : index
+  %lane = kernel.workitem.id<x> : index
+  %c4 = index.constant 4 : index
+  %col_raw = index.mul %lane, %c4 : index
+  %col = index.assume %col_raw [range(%col_raw, 0, 1020), multiple_of(%col_raw, 4)] : index
+  %zero = index.constant 0 : offset
+  %kv = buffer.view %k[%zero] : buffer -> view<[%tokens]x1024xf32>
+  %vv = buffer.view %v[%zero] : buffer -> view<[%tokens]x1024xf32>
+  %k16v = buffer.view %k16[%zero] : buffer -> view<[%tokens]x1024xf16>
+  %v16v = buffer.view %v16[%zero] : buffer -> view<[%tokens]x1024xf16>
+  %kf = vector.load %kv[%row, %col] : view<[%tokens]x1024xf32> -> vector<4xf32>
+  %vf = vector.load %vv[%row, %col] : view<[%tokens]x1024xf32> -> vector<4xf32>
+  %kh = vector.fptrunc %kf : vector<4xf32> to vector<4xf16>
+  %vh = vector.fptrunc %vf : vector<4xf32> to vector<4xf16>
+  vector.store %kh, %k16v[%row, %col] : vector<4xf16>, view<[%tokens]x1024xf16>
+  vector.store %vh, %v16v[%row, %col] : vector<4xf16>, view<[%tokens]x1024xf16>
+  kernel.return
+}
+''', NAME=name, MAXROWS=MAXROWS)
+    return name, src
+
+def _attention_flash64(name, scale, query_tile=64, key_tile=64):
     """Cooperating 16-query waves reuse a K/V tile staged once per workgroup."""
     assert query_tile in (16, 64, 128) and key_tile in (32, 64)
     assert query_tile * 2 >= key_tile
@@ -876,8 +907,8 @@ def _attention_flash64(name, scale, query_tile=128, key_tile=64):
   %zero_v16 = vector.splatf 0.0 : vector<16xf16>
   %init = vector.fragment<init> %zero_v8 shape [%c16, %c16] : vector<8xf32>
   %qv = buffer.view %q[%zero] : buffer -> view<[%tokens]x1024xf32>
-  %kv = buffer.view %k[%zero] : buffer -> view<[%tokens]x1024xf32>
-  %vv = buffer.view %v[%zero] : buffer -> view<[%tokens]x1024xf32>
+  %kv = buffer.view %k[%zero] : buffer -> view<[%tokens]x1024xf16>
+  %vv = buffer.view %v[%zero] : buffer -> view<[%tokens]x1024xf16>
   %ov = buffer.view %o[%zero] : buffer -> view<[%tokens]x1024xf32>
   %kbytes = index.constant $KBYTES : offset
   %vbytes = index.constant $VBYTES : offset
@@ -920,10 +951,8 @@ def _attention_flash64(name, scale, query_tile=128, key_tile=64):
     for d in range(4):
         L.append(f'''    %kc{d}a = index.add %qcol, %d{d} : index
     %kc{d} = index.assume %kc{d}a [range(%kc{d}a, 0, 1008)] : index
-    %kraw{d} = vector.load %kv[%key, %kc{d}] : view<[%tokens]x1024xf32> -> vector<16xf32>
-    %vraw{d} = vector.load %vv[%key, %kc{d}] : view<[%tokens]x1024xf32> -> vector<16xf32>
-    %kh{d} = vector.fptrunc %kraw{d} : vector<16xf32> to vector<16xf16>
-    %vh{d} = vector.fptrunc %vraw{d} : vector<16xf32> to vector<16xf16>
+      %kh{d} = vector.load %kv[%key, %kc{d}] : view<[%tokens]x1024xf16> -> vector<16xf16>
+      %vh{d} = vector.load %vv[%key, %kc{d}] : view<[%tokens]x1024xf16> -> vector<16xf16>
     %km{d} = vector.select %key_mask, %kh{d}, %zero_v16 : vector<16xf16>
     %vm{d} = vector.select %key_mask, %vh{d}, %zero_v16 : vector<16xf16>
     vector.store %km{d}, %ks[%key_lane, %d{d}] : vector<16xf16>, view<{key_tile}x72xf16>

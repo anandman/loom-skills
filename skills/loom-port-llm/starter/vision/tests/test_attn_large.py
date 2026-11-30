@@ -47,10 +47,18 @@ def case_source(tokens, capture):
     lines = [f"check.case public @{name} {{",
              f"  %t = check.literal value({tokens}) : index",
              "  %gw = check.literal value(128) : index"]
-    for x in ("q", "k", "v"):
-        lines.append(f'  %{x} = check.file.read.npy path("{x}_{tokens}.npy") : tensor<{tokens}x{WIDTH}xf32>')
+    lines.append(f'  %q = check.file.read.npy path("q_{tokens}.npy") : tensor<{tokens}x{WIDTH}xf32>')
+    if capture:
+        for x in ("k", "v"):
+            lines.append(f'  %{x} = check.file.read.npy path("{x}_{tokens}.npy") : tensor<{tokens}x{WIDTH}xf32>')
+        for x in ("k16", "v16"):
+            lines.append(f"  %{x} = check.generate.fill value(0.0) : tensor<{tokens}x{WIDTH}xf16>")
+        lines.append(f"  kernel.launch @v_attn_pack_kv_f16_1024[%t](%t, %k, %v, %k16, %v16) : [index](index, tensor<{tokens}x{WIDTH}xf32>, tensor<{tokens}x{WIDTH}xf32>, tensor<{tokens}x{WIDTH}xf16>, tensor<{tokens}x{WIDTH}xf16>)")
+    else:
+        for x in ("k16", "v16"):
+            lines.append(f'  %{x} = check.file.read.npy path("{x}_{tokens}.npy") : tensor<{tokens}x{WIDTH}xf16>')
     lines += [f"  %o = check.generate.fill value(0.0) : tensor<{tokens}x{WIDTH}xf32>",
-              f"  kernel.launch @v_attn_64x16_s1024_0_0_0[%t](%t, %gw, %q, %k, %v, %o) : [index](index, index, tensor<{tokens}x{WIDTH}xf32>, tensor<{tokens}x{WIDTH}xf32>, tensor<{tokens}x{WIDTH}xf32>, tensor<{tokens}x{WIDTH}xf32>)"]
+              f"  kernel.launch @v_attn_64x16_s1024_0_0_0[%t](%t, %gw, %q, %k16, %v16, %o) : [index](index, index, tensor<{tokens}x{WIDTH}xf32>, tensor<{tokens}x{WIDTH}xf16>, tensor<{tokens}x{WIDTH}xf16>, tensor<{tokens}x{WIDTH}xf32>)"]
     if capture:
         lines.append(f'  check.file.write.npy value(%o) path("got_{tokens}.npy") mode(always) : tensor<{tokens}x{WIDTH}xf32>')
     lines += ["  check.return", "}"]
@@ -60,8 +68,9 @@ def case_source(tokens, capture):
 def prepare(directory):
     os.makedirs(directory, exist_ok=True)
     _, kernel = G.attention(DIM, HEADS, WIDTH, 0, 0, 0, SCALE)
+    _, pack = G.attention_pack_kv_f16()
     with open(os.path.join(directory, "large.loom"), "w") as f:
-        f.write(kernel + "\n" + "\n".join(case_source(t, True) for t in SIZES))
+        f.write(kernel + "\n" + pack + "\n" + "\n".join(case_source(t, True) for t in SIZES))
     with open(os.path.join(directory, "bench.loom"), "w") as f:
         f.write(kernel + "\n" + "\n".join(case_source(t, False) + f"check.benchmark<@large_attn_{t}> @attn_{t}_bm\n" for t in SIZES))
     for tokens in SIZES:
@@ -69,6 +78,8 @@ def prepare(directory):
         q, k, v = (rng.standard_normal((tokens, WIDTH)).astype(np.float32) for _ in range(3))
         for name, value in (("q", q), ("k", k), ("v", v)):
             np.save(os.path.join(directory, f"{name}_{tokens}.npy"), value)
+        np.save(os.path.join(directory, f"k16_{tokens}.npy"), k.astype(np.float16))
+        np.save(os.path.join(directory, f"v16_{tokens}.npy"), v.astype(np.float16))
         rows = sample_rows(tokens)
         np.save(os.path.join(directory, f"rows_{tokens}.npy"), rows)
         np.save(os.path.join(directory, f"ref_{tokens}.npy"), reference(q, k, v, rows))
