@@ -101,6 +101,29 @@ if arch not in ("llama", "mistral", "granite", "qwen2", "qwen3", "qwen35", "qwen
 for _g in sorted(g for g in {h // max(cfg["kv_heads"], 1) for h in (layer_heads or [heads])} if g & (g - 1)):
     print(f"NOTE: {_g} query heads per KV head (not a power of two): flash prefill stages K/V for the power of two "
           "below it and the extra waves skip staging (gen_flash2.py); check the long goldens")
+# Granite (llama.cpp src/models/granite.cpp): token embeddings times granite.embedding_scale, each branch (attention output, FFN
+# output) times granite.residual_scale before it joins the residual, scores scaled by granite.attention.scale instead of
+# 1/sqrt(head_dim) (cfg q_scale: the factor on the stored queries, gen_llm.qk_rope), and the logits DIVIDED by granite.logit_scale
+# (cfg logit_divisor). granite.deepstack_mapping (Granite Vision): layer il > 0 adds feature slice mapping[il] (slice 0 is the
+# input row) to the residual; cfg deepstack_mapping keeps it for the image encoder plan (the trunk does not inject it yet). With
+# a mapping llama.cpp scales token rows only (llama-graph.cpp scale_tok_only): feature rows keep their scale 1 (gen_llm: VISION).
+if arch == "granite":
+    import math
+    if A("rope.scaling.finetuned") is False:   # llama.cpp granite.cpp: finetuned false means no RoPE at all (NoPE)
+        raise SystemExit("STOP: granite.rope.scaling.finetuned is false (NoPE): the starter always applies RoPE")
+    if A("embedding_scale"):
+        cfg["embed_scale"] = float(A("embedding_scale"))
+    if A("residual_scale"):
+        cfg["residual_scale"] = float(A("residual_scale"))
+    if A("attention.scale"):
+        cfg["q_scale"] = float(A("attention.scale")) * math.sqrt(head_dim)
+    if A("logit_scale"):
+        cfg["logit_divisor"] = float(A("logit_scale"))
+    _dsm = A("deepstack_mapping")
+    if _dsm is not None and any(int(i) >= 0 for i in _dsm):
+        cfg["deepstack_mapping"] = [int(i) for i in _dsm][:L]
+    print(f"granite scales: embedding {cfg.get('embed_scale')}, residual {cfg.get('residual_scale')}, query factor {cfg.get('q_scale')}, "
+          f"logits / {cfg.get('logit_divisor')}" + (f", deepstack {cfg['deepstack_mapping']}" if "deepstack_mapping" in cfg else ""))
 # Sliding-window layers from the GGUF's per-layer pattern (gemma/flint/muse-glimmer style).
 # {arch: (n, dense_first)}: the period llama.cpp's llama_hparams::set_swa_pattern(n, dense_first) hard-codes for the
 # architecture when the GGUF has none; full attention on layers i % n == n - 1 (dense_first: i % n == 0).
@@ -344,6 +367,10 @@ if template:
         for name, ok, detail in results:
             print("chat", "OK  " if ok else "SKIP" if ok is None else "FAIL", name, "-", detail)
         cfg["chat"] = chat
+        if arch == "granite" and chat["call_format"] == "hermes":
+            # Granite Vision (greedy, Q4_K_M) writes `<tool_call>{...}` and ends the turn without `</tool_call>`: the call is complete
+            # when its object closes (build.py patch_calls_close_optional)
+            chat["calls_close_optional"] = True
         if chat["call_format"] == "json" and "<|python_tag|>" in tokens:
             # Llama 3.1 opens a call with <|python_tag|> (the template never prints it). Kept in the decoded text
             # (nonspecial) so complete_text stores the turn as generated: the KV row then matches the canonical
@@ -368,8 +395,11 @@ if head_dim not in (64, 128, 256):
     print("WARNING: head_dim", head_dim, "is not 64, 128 or 256: the attention kernels support only those")
 if cfg["chat"] is None:
     print("WARNING: no chat block; fill it by hand from tokenizer.chat_template (fields: see chat_probe.py)")
-if arch == "qwen4exp":   # hyper-connections, per-layer-embedding hash table, sparse indexed attention: no starter kernels
-    print("NOTE: arch qwen4exp is ported from a catalog package (reference/qwen4exp-example, port.sh CATALOG=qwen4exp): the "
+if arch == "qwen4exp":   # hyper-connections, PLE hash table, sparse indexed attention: the family generator (qwen4exp/)
+    # every qwen4exp.* metadata key: the generator's geometry check and PLE hash constants read them
+    cfg["arch_meta"] = {k[len(arch) + 1:]: (v if not isinstance(v, (list, tuple)) else list(v)) for k, v in
+                        ((k, field(k)) for k in r.fields if k.startswith(arch + "."))}
+    print("NOTE: arch qwen4exp is built by the family generator (starter/qwen4exp/gen_qwen4exp.py): the "
           "starter-coverage warnings above (arch unknown, head_dim, no kernels for q5_1, 12 query heads per KV head) do not apply")
 json.dump(cfg, open(out, "w"), indent=1)
 print("wrote", out)

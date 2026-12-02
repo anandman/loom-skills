@@ -203,10 +203,11 @@ def build_refs(a, dev, models, refs, steps_of):
     return jobs, skipped, NAME
 
 
-def build(a):
+def build(a, sampling_decode=None, extra_models=None, published_memory=None):
     dev = DEVICES[a.device]
     refs = json.load(open(a.refs)) if a.refs else {}
     models = {m["repo"].split("/")[-1]: m for m in json.load(open(os.path.join(ROOT, ".github", "nightly-models.json")))["models"]}
+    models.update(extra_models or {})
 
     def steps_of(n, nc, lr, rot=0, ext=()):
         return job_presets.apply(a.preset, full_steps(n, nc, lr, rot, ext), "staging", a.gates)
@@ -244,7 +245,7 @@ def build(a):
         old = (refs.get(slug) or {}).get("old") or ref(a.old_org, slug, a.old_rev)
         new = (refs.get(slug) or {}).get("new") or ref(a.new_org, slug, a.new_rev)
         # a fast model's decode rate is bimodal per serve session (Qwen3-0.6B: ~297 or ~330 tok/s, both packages): more sessions per side
-        dec = card_lib.published_decode(slug, a.old_org, gpu=a.device)   # the published target-GPU decode (--old-org, never a pinned ref's org: a staging card may carry no target-GPU number)
+        dec = (sampling_decode if sampling_decode is not None else card_lib.published_decode)(slug, a.old_org, gpu=a.device)
         n, rr = card_lib.sampling_plan(dec, a.fast_tps)   # the sampling rule (methodology rule 5): fast: 6 sessions, 3 samples per session
         n = a.reps or n
         nc = 4 if rr > 1 else 2
@@ -277,7 +278,15 @@ def build(a):
                 # session's value is the median of its samples), 6 sessions of each kind
                 "steps": steps})
             continue
-        got = r9700_fields(slug, fit[slug], m, pool, a.device)
+        if slug in fit:
+            got = r9700_fields(slug, fit[slug], m, pool, a.device)
+        else:
+            budget = (published_memory or {}).get(slug)
+            if type(budget) is not int or not 0 < budget <= pool:
+                raise ValueError(f"{slug}: no {a.device} fit row or published serving budget within its {pool}-byte pool")
+            # Uplift serves both immutable presets unchanged. The actual paired run
+            # verifies admission at the published budget when there is no sizing row.
+            got = ({f"memory_bytes_{dev['runner']}": budget}, {}, {"execution": {}}, None)
         if not got:
             skipped.append(slug)   # the weights do not fit: no run (the card says "doesn't fit")
             continue

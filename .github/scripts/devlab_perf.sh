@@ -42,6 +42,8 @@
 # Variant V: {"name": "card"}                                    the card's own programs, as published
 #            {"name": "fun", "card": "loom-fun/<repo>"}              another card's published programs next to this job's card (a Strix
 #                                                                    A/B of the staging package against the loom-fun one: ab / perf / textmatch)
+#            {"name": "y", "card": "ORG/REPO@REV", "program_fixes": true}   those published programs with the kit's fixes of programs
+#                                                                    it cannot regenerate (starter/vt_pages.py; out/program_fixes_y.log)
 #            {"name": "x", "build": {"ENV": "1"}, "build_args": [...], "ref": "origin/main",
 #             "execution": {"draft_depth": 3}, "double": ["llm_verify:g_head_mv", "*:g_mv_q8_0"]}
 #            "context": N: the served context of a reduced-context model on the R9700 (execution context_capacity / pool_capacity N;
@@ -64,6 +66,7 @@
 # Job/experiment "env": {"NAME": "value"}: environment for every step.
 # Job "thinking": off (default) | on: chat_template_kwargs.enable_thinking sent to BOTH engines in every step.
 # Steps S: ab:R[:on|off]        every variant in ONE loom-serve (small context), ab_decode.py R interleaved rounds
+#          image:R              image TTFT (image_ttft.py) of every variant in ONE loom-serve (small context), R interleaved rounds
 #          perf:V:N:ctx         perf.py --decode-ctx 16000,124000 (decode_tps_16k / decode_tps_128k rows)
 #          perf:V:N[:long]      V served alone with its own settings: perf.py N times (+ --long); N runs = one session (its value: the median of
 #                               its samples); one run per session = perf:V:1 repeated (a round each). Job "repeat_rows": R (fast models: 3) adds --repeat-rows R
@@ -85,7 +88,8 @@
 #                               (job "vllm_max_len": --max-model-len, default the served context); perf_vllm_nN.jsonl, vllm_args_on.txt, vllm_kv_on.txt, vllm_version.txt (a card with no llama.cpp baseline)
 #          vllmc4[:N]           4 streams on vLLM without drafting, N (default 3) runs of c4_steady.py: c4_vllm_nN.txt
 #          gufoperf:N[:long]    Gufo (job/experiment "gufo": {"image": DOCKER_IMAGE@sha256, "model": "OWNER/REPO@REV/FILE", "draft": "OWNER/REPO@REV/FILE",
-#                               "speculative": "dflash2", "context": 65536}) serving ITS OWN model through its OpenAI server (gufo serve llm, the release
+#                               "speculative": "dflash2"|"mtp" (mtp passes the draft as --mtp-model), "projector": "OWNER/REPO@REV/FILE" (--mmproj),
+#                               "context": 65536}; a split GGUF names its -00001-of-N shard, the rest are fetched/mounted beside it) serving ITS OWN model through its OpenAI server (gufo serve llm, the release
 #                               container under docker), perf.py --kind gufo N times (client-timed like Loom): perf_gufo.jsonl, gufo_args_on.txt,
 #                               gufo_version.txt, gufo_model.txt (file + sha256), gufo_metrics_on_*.txt (its /metrics after each session: drafted acceptance)
 #          gufoc4[:N]           4 streams on Gufo without drafting (--speculative off --sessions 4), N (default 3) runs of c4_steady.py: c4_gufo.txt
@@ -149,6 +153,8 @@ qv() { python3 -c "import json,sys; e=json.load(open('$exp')); j=next(j for j in
 repo_ref=$(q "print(j.get('card') or e['card'])"); repo=${repo_ref%@*}; mem=$(q "print(j.get('memory_bytes') or e['memory_bytes'])")
 kit=$(q "print((j['kit'] if 'kit' in j else e.get('kit')) or '-')"); tag=$(q "print(j.get('llamacpp') or e.get('llamacpp') or '-')"); variants=$(q "print(' '.join(v['name'] for v in j['variants']))")
 steps=$(q "print(' '.join(j['steps']))")
+uplift=$(q "print(int(j.get('uplift') is True))")
+carried=$(q "print(int(j.get('carried') is True))")   # an uplift of a package from a kit not in this repo (fleet/carried.json)
 vtag=$(q "print(j.get('llamacpp_vulkan') or e.get('llamacpp_vulkan') or '-')")
 vkv=$(q "print(j.get('vulkan_kv') or e.get('vulkan_kv') or 'auto')")
 lkv=$(q "print(j.get('llama_kv_rocm') or '')")   # ROCm llama.cpp KV pool tokens when 65536 does not fit the GPU (r9700_jobs.py sets it)
@@ -156,6 +162,7 @@ lvkv=$(q "v=j.get('llama_kv_vulkan'); assert v is None or (type(v) is int and v 
 # "repeat_rows": 3 on a job (a fast model, published decode > 100 tok/s: methodology rule 5): every perf.py run measures decode_2k,
 # decode_32k and prefill_8k that many times (perf.py --repeat-rows); a session's value is the median of its samples
 rrows=$(q "print(j.get('repeat_rows') or e.get('repeat_rows') or 1)")
+declare -A pseeds=()   # uplift: perf sessions per variant and mode (paired prompt seeds)
 RUNNER=$(q "print(j.get('runner') or e.get('runner') or 'strix')")
 # "env": {"NAME": "value"} on the experiment or a job: exported for every step (gates.sh switches; the job's wins)
 eval "$(q "import shlex; print('\n'.join(f'export {k}={shlex.quote(str(v))}' for k, v in {**(e.get('env') or {}), **(j.get('env') or {})}.items()))")"
@@ -263,28 +270,47 @@ fetch_card() {   # fetch_card REF -> sets CARD_DIR, CARD_BASE, CARD_REV: the car
   # directory left by an earlier job on this runner is reused only when it holds that commit
   bs=https://huggingface.co/$r/resolve/$rv; CARD_BASE=$bs; CARD_REV=$rv
   if [ "$rv" = main ] || [ "$(cat "$CARD_DIR/.fetched" 2>/dev/null)" != "$rv" ]; then
-    step "fetch $r"; rm -rf "$CARD_DIR"
+    step "fetch $r"; rm -rf "$CARD_DIR" "$WORK/fetch-cache" "$WORK/hf-home"   # a fetch-cache left by a job that stopped mid-fetch
+    # Card directories of earlier jobs stay on the runner for reuse; a big card (Flash-Next: 104 GB, fetched into a cache then
+    # copied = twice that while it installs) fails with ENOSPC behind them. Evict other cards, least recently fetched first,
+    # until FETCH_FREE_GB (default 240) are free.
+    need=$(( ${FETCH_FREE_GB:-240} * 1024 * 1024 ))
+    for old in $(ls -dtr "$WORK"/_card/*/ 2>/dev/null); do
+      [ "$(df -Pk "$WORK" | awk 'NR == 2 {print $4}')" -ge "$need" ] && break
+      case " ${CARDS_THIS_JOB:-} $CARD_DIR " in *" ${old%/} "*) continue;; esac   # never a card this job uses
+      { echo "evict ${old%/} (free $(df -Ph "$WORK" | awk 'NR == 2 {print $4}'))"; rm -rf "${old%/}"; }
+    done
+    df -Ph "$WORK" | awk 'NR == 2 {print "free before fetch: " $4}'
     # a card with several presets (the R9700's `<first>-r9700`) needs one named: install the first (the default), then add the others' blocks
     # to the installed model.json (same variant and programs, so they only name other execution settings): both can then be served
     curl -fsSL --retry 3 "$bs/model.json" -o "$out/model_card.json" || { echo "FAIL: no model.json in $r"; exit 1; }
-    pf=$(python3 -c "import json,sys; p=list(json.load(open(sys.argv[1]))['presets']); print('--preset=' + p[0] if len(p) > 1 else '')" "$out/model_card.json")
+    # a device preset with its own program set (model.json "programs", e.g. chat-r9700 -> program/rdna4/) is the one fetched on its device
+    pf=$(python3 -c "import json,sys; p=json.load(open(sys.argv[1]))['presets']; f=next(iter(p)); d=f+sys.argv[2]; print('--preset=' + (d if d in p and p[d].get('programs') != p[f].get('programs') else f) if len(p) > 1 else '')" "$out/model_card.json" "$RSUF")
     # LOCAL_HF_CACHE=1 (a dev machine, not a runner): the weights come from (and stay shared with) the user's own HF cache,
     # never a second download or copy of a multi-GB GGUF
-    if [ "${LOCAL_HF_CACHE:-0}" = 1 ]; then hfh=${HF_HOME:-$HOME/.cache/huggingface}; mat=share; else hfh=$WORK/hf-home; mat=copy; fi
+    # On a runner the download cache and the card live on one filesystem: `auto` hardlinks the weights into the card (one copy on
+    # disk; a 104 GB card fetched with `copy` needed ~210 GB and failed with ENOSPC on hosts with 184 GB free), and the cache is
+    # then removed below. A shared file that fell back to a symlink into the cache is copied before that.
+    if [ "${LOCAL_HF_CACHE:-0}" = 1 ]; then hfh=${HF_HOME:-$HOME/.cache/huggingface}; mat=share; else hfh=$WORK/hf-home; mat=${FETCH_MATERIALIZE:-auto}; fi
     HF_HOME="$hfh" HF_HUB_CACHE="$hfh/hub" "$root/.venv/bin/loom-fetch" "$bs/model.json" $pf --no-input --materialize=$mat --cache "$WORK/fetch-cache" --output="$CARD_DIR" > "$out/fetch.log" 2>&1 || { tail "$out/fetch.log"; echo "FAIL: loom-fetch $r"; exit 1; }
     [ -z "$pf" ] || python3 - "$out/model_card.json" "$CARD_DIR/model.json" <<'EOF' || exit 1
 import json, sys
 src, dst = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 for n, p in src["presets"].items():
-    if n not in dst["presets"]:
-        assert p["variant"] in dst["variants"] and p["programs"] in dst["programs"], f"preset {n} needs another variant or program set"
-        dst["presets"][n] = p
+    if n not in dst["presets"] and p["variant"] in dst["variants"] and p["programs"] in dst["programs"]:
+        dst["presets"][n] = p   # a preset of another program set is not installed (another device's)
 json.dump(dst, open(sys.argv[2], "w"), indent=1)
 print("presets:", list(dst["presets"]))
 EOF
     curl -fsSL --retry 3 "$bs/llm_config.json" -o "$CARD_DIR/llm_config.json" || exit 1
+    if [ "${LOCAL_HF_CACHE:-0}" != 1 ]; then
+      find "$CARD_DIR" -type l | while read -r l; do
+        t=$(readlink -f "$l"); case "$t" in "$WORK/fetch-cache"/*|"$WORK/hf-home"/*) cp --remove-destination "$t" "$l" || exit 1;; esac
+      done || { echo "FAIL: materializing $r's shared files"; exit 1; }
+    fi
     rm -rf "$WORK/fetch-cache" "$WORK/hf-home"; echo "$rv" > "$CARD_DIR/.fetched"
   fi
+  CARDS_THIS_JOB="${CARDS_THIS_JOB:-} $CARD_DIR"
 }
 fetch_card "$repo_ref"; card=$CARD_DIR; base=$CARD_BASE
 echo "$repo@$CARD_REV" > "$out/card_revision.txt"   # the commit of the job's card this job fetched (a pinned REV resolved to the full sha)
@@ -423,6 +449,9 @@ EOF2
     ( cd "${KIT[$v]}" && env $envs ${KBV[$v]:+LOOM_KB_ROOT=${KBV[$v]}} "$T" build.py "$D/$v/cfg.json" "$pkg" $slugarg --tokenizer "$card/tokenizer.json" --model-id "$cardid" $cardargs $extra ) > "$out/build_$v.log" 2>&1 \
       || { tail -30 "$out/build_$v.log"; echo "FAIL: build $v"; exit 1; }
     tail -3 "$out/build_$v.log"
+    if [ "$uplift" = 1 ] && [ "$(qv "$v" "print(v.get('sdk', ''))")" = "0.3.0" ]; then
+      "$T" "$here/skills/loom-migrate/scripts/sdk030_proposal_counts.py" "$pkg" || exit 1
+    fi
   else
     kit_for "$v" "" || exit 1
     vcard=$card; vrepo=$(qv "$v" "print(v.get('card') or '')")   # variant "card": ORG/REPO = that card's published programs (e.g. loom-fun's, next to the staging card's)
@@ -445,6 +474,23 @@ for k in ("draft", "drafter", "assistant"):
         c[k]["gguf"] = par(c[k]["gguf"])
 json.dump(c, open(os.path.join(pkg, "llm_config.json"), "w"), indent=1)
 EOF
+    # "carry": true (an SDK uplift of a package the kit cannot regenerate, fleet/uplift_qualify.py): the published programs on the
+    # variant's SDK, with that SDK version's mechanical program migration (skills/loom-migrate/versions)
+    if [ "$(qv "$v" "print(v.get('carry') is True)")" = True ]; then
+      csdk=$(qv "$v" "print(v.get('sdk', ''))")
+      [ "$csdk" = "0.3.0" ] || { echo "FAIL: carried variant $v: no program migration to SDK '$csdk' (only 0.3.0: sdk030_proposal_counts.py)"; exit 1; }
+      rm -rf "$pkg/program" && cp -rL "$vcard/program" "$pkg/program" || exit 1   # its own files: the card's stay as published (the baseline serves them)
+      "$T" "$here/skills/loom-migrate/scripts/sdk030_proposal_counts.py" "$pkg" || { echo "FAIL: SDK 0.3.0 program migration of $v"; exit 1; }
+    fi
+  fi
+  # "program_fixes": true (a card variant): the kit's fixes of published programs it cannot regenerate (starter/vt_pages.py)
+  if [ "$(qv "$v" "print(bool(v.get('program_fixes')) and 'build' not in v)")" = True ]; then
+    for f in "$pkg"/program/llm.loom "$pkg"/program/*/llm.loom; do
+      [ -f "$f" ] || continue
+      rm -f "$f.fix"; "$T" "${KIT[$v]}/vt_pages.py" "$f" "$f.fix" | sed "s|^|${f#"$pkg"/}: |" >> "$out/program_fixes_$v.log" || exit 1
+      mv "$f.fix" "$f"
+    done
+    cat "$out/program_fixes_$v.log"
   fi
   # ablation: every kernel.launch in PROGRAM matching REGEX ("PROGRAM:REGEX", PROGRAM * = any) runs twice
   "$T" - "$pkg/program/llm.loom" "$(qv "$v" "print(json.dumps(v.get('double') or []))")" <<'EOF'
@@ -461,9 +507,18 @@ if rules:
             out.append(ln); n += 1
     open(p, "w").write("\n".join(out)); print(f"ablation: doubled {n} launches")
 EOF
-  "$T" - "$pkg/model.json" "$(qv "$v" "print(json.dumps(v.get('execution') or {}))")" "$cardid-$v" "$(qv "$v" "print(json.dumps(v.get('cap_pool')))")" <<'EOF'
-import json, sys
+  "$T" - "$pkg/model.json" "$(qv "$v" "print(json.dumps(v.get('execution') or {}))")" "$cardid-$v" "$(qv "$v" "print(json.dumps(v.get('cap_pool')))")" "$(qv "$v" "print(json.dumps(v.get('preset_execution')))")" <<'EOF' || exit 1
+import copy, json, sys
 m = json.load(open(sys.argv[1])); ex = next(iter(m["presets"].values()))["execution"]
+presets = json.loads(sys.argv[5])
+if presets:
+    default = next(iter(m["presets"]))
+    assert default in presets, f"rebuilt default preset {default!r} is absent from the published package"
+    base = m["presets"][default]
+    for name, execution in presets.items():
+        m["presets"].setdefault(name, copy.deepcopy(base))
+        target = m["presets"][name]["execution"]
+        target.update({k: v for k, v in execution.items() if k != "pool_capacity" or k in target})
 cap = json.loads(sys.argv[4])   # "cap_pool": N (R9700, fixed backing commits the pool eagerly): a pool above N shrinks to N, the context with it
 for pr in m["presets"].values():   # the overrides apply to every preset (build.py --prefill-r9700 adds a second one)
     # a v0.2 package has no pool_capacity (the server derives the pool): an override of it is dropped there (and the served context is context_capacity)
@@ -487,6 +542,21 @@ done
 pkg_preset() {   # pkg_preset MODEL_JSON -> the preset this runner serves ("" for a card with one preset): the R9700's <first><suffix> when it has one, else the first
   "$T" -c "import json,sys; p=list(json.load(open(sys.argv[1]))['presets']); r=p[0] + sys.argv[3]; print((r if sys.argv[2] and r in p else p[0]) if len(p) > 1 else '')" "$1" "$RDEV" "$RSUF"
 }
+check_registration() {
+  local variant=$1 log=$out/serve_$1.out
+  if ! grep -q "^FAILED perf-$variant$" "$log"; then
+    return 0
+  fi
+  echo "REGISTRATION FAILED on $RUNNER for variant $variant (see serve_$variant.out):"
+  grep -m6 -E 'AMDGPU|error|ERROR' "$log" | cut -c1-300
+  if [ "$uplift" = 1 ]; then
+    # This is loom-serve's terminal registration status. Further starts repeat the
+    # same compile and cannot supply a paired qualification.
+    printf '%s\t%s\n' "$variant" "${s:-}" > "$out/uplift_registration_failure.tsv"
+    exit 2
+  fi
+  return 1
+}
 serve_alone() { # serve_alone VARIANT
   vllm_down; gufo_down
   for f in "$LOOM_SERVE_STATE"/*.pid; do [ -f "$f" ] && "$SV/stop.sh" "$(basename "$f" .pid)" >/dev/null 2>&1; done
@@ -498,15 +568,17 @@ serve_alone() { # serve_alone VARIANT
   # (the job's "require_preset_r9700" covers the job's own card; a variant of another card, e.g. the old package of an A/B, has no R9700 preset unless it sets the key itself)
   if [ -z "$rp" ] && [ -n "$RDEV" ] && [ "$(qv "$1" "print(v['require_preset_$RUNNER'] if 'require_preset_$RUNNER' in v else (j.get('require_preset_$RUNNER') or '') if 'card' not in v else '')")" = True ]; then
     echo "FAIL: the card has no <first>$RSUF preset (its fit row has ${RUNNER}_execution): publish the package with it first"; return 1; fi
-  # elsewhere (Strix) a package with several presets serves its first (the default), as the card's Strix Quick start fetches --preset=<first>
-  [ -z "$rp" ] && [ -z "$RDEV" ] && rp=$("$T" -c "import json,sys; p=list(json.load(open(sys.argv[1]))['presets']); print(p[0] if len(p) > 1 else '')" "$D/$1/pkg/model.json")
+  # Multi-preset cards also require a name on runners without a dedicated preset.
+  [ -z "$rp" ] && rp=$(pkg_preset "$D/$1/pkg/model.json")
   if [ -n "$rp" ] && [[ "$sa" != *--preset=* ]]; then sa="--preset=$rp $sa"; fi
   vmem=$(qv "$1" "print(v.get('memory_bytes') or '$mem')")   # variant "memory_bytes": "none" with --pool_backing=fixed
+  sdk_root "$1" || { echo "FAIL: SDK of variant $1"; return 1; }; local vroot=$SDKR
   # every GPU is served as its card's Quick start serves it: the registry device's card.serve_args (card_lib.GPUS "serve_args": --pool_backing=fixed on the
   # R9700 and on Strix Halo, no --memory_bytes; the R9700's elastic trim + compaction stalls the long-prefill rows, hrx-loom 0.2.0's elastic backing
   # costs Strix prefill, notes u1_rootcause), unless the variant brings its own serve_args/memory_bytes or is "elastic": true (--memory_bytes on any GPU)
-  # (+ --parameter_mode=preload where the package's weights fit the GPU's host copy limit: card_lib.package_serve_args, from the package's own model.json.lock sizes)
-  gsa=$("$T" -I -c "import sys; sys.path.insert(0, sys.argv[1]); import card_lib; print(' '.join(card_lib.package_serve_args(sys.argv[2], sys.argv[3])))" "$here/skills/loom-benchmark/scripts/card" "${RDEV:-strix-halo}" "$D/$1/pkg") \
+  # The installed SDK controls legacy preload independently of the generator's package pin.
+  local gsa
+  gsa=$("$T" -I -c "import sys; sys.path.insert(0, sys.argv[1]); import card_lib; print(' '.join(card_lib.package_serve_args(sys.argv[2], sys.argv[3], card_lib.load_json(sys.argv[4]))))" "$here/skills/loom-benchmark/scripts/card" "${RDEV:-strix-halo}" "$D/$1/pkg" "$vroot/loom-install.json") \
     || { echo "FAIL: card_lib.package_serve_args(${RDEV:-strix-halo}) (the device's card serve flags)"; return 1; }
   local memneed=""
   if [ -n "$gsa" ] && [[ "$sa" != *--pool_backing=* ]] && [ "$(qv "$1" "print(bool(v.get('elastic') or v.get('memory_bytes')))")" = False ]; then
@@ -515,7 +587,6 @@ serve_alone() { # serve_alone VARIANT
     memneed=$vmem   # the elastic budget bounds what fixed backing commits: serve.sh's memcheck still guards the host (Strix memory is host RAM)
     vmem=none
   fi
-  sdk_root "$1" || { echo "FAIL: SDK of variant $1"; return 1; }; local vroot=$SDKR
   export LOOM_ROOT=$vroot VENV=$vroot/.venv   # the variant's SDK serves it (and runs gates / kernel tests on it)
   [ -n "${PROFILE_SA:-}" ] && sa="$sa $PROFILE_SA"   # the profile step: --print_device_statistics
   # VRAM still held by the process that was just stopped (a vLLM / llama.cpp server, the reference fill, the last loom-serve) makes the load fail
@@ -534,7 +605,7 @@ serve_alone() { # serve_alone VARIANT
   fi
   mem_guard "serve $1" || return 1
   step "serve $1 (SDK root $vroot)"; LOOM_MEMNEED=$memneed LOOM_ACTIVE_WAIT=$aw "$SV/serve.sh" "perf-$1" "$PORT" amdgpu "$vmem" "$D/$1/pkg/model.json" ${sa:+-- $sa} > "$out/serve_$1.out" 2>&1; tail -2 "$out/serve_$1.out"
-  grep -q '^FAILED' "$out/serve_$1.out" && { echo "REGISTRATION FAILED on $RUNNER for variant $1 (fast fail, see serve_$1.out):"; grep -m6 -E 'AMDGPU|error|ERROR' "$out/serve_$1.out" | cut -c1-300; return 1; }
+  check_registration "$1" || return 1
   curl -sf "$url/v1/models" >/dev/null || return 1
   # "ready" is the compiled registration; the weights load on the FIRST request, and until then every request is refused. Wait for that
   # first answer before any step sends its own (a cold runner lost the first server of a job to it: func, gates, consistency failed
@@ -650,12 +721,18 @@ gufo_sha() {   # gufo_sha FILE -> its content sha256: an HF cache snapshot entry
   if [[ $b =~ ^[0-9a-f]{64}$ ]]; then echo "$b"; else sha256sum "$1" | cut -d' ' -f1; fi
 }
 gufo_path() {   # gufo_path OWNER/REPO[@REV]/FILE -> a local file: the user's HF cache (LOCAL_HF_CACHE=1, never copied), else a download into $WORK/hf
-  local f=$1 r rev=main name; r=${f%/*}; name=${f##*/}; [[ $r == *@* ]] && { rev=${r#*@}; r=${r%@*}; }
+  local f=$1 r rev=main name   # OWNER/REPO[@REV]/PATH, PATH may name a subdirectory (MTP/x.gguf)
+  r=$(cut -d/ -f1-2 <<< "$f"); name=$(cut -d/ -f3- <<< "$f"); [[ $r == *@* ]] && { rev=${r#*@}; r=${r%@*}; }
   if [ "${LOCAL_HF_CACHE:-0}" = 1 ]; then
     local hub=${HF_HOME:-$HOME/.cache/huggingface}/hub/models--${r//\//--} c
     for c in "$hub"/snapshots/$([ "$rev" = main ] && echo '*' || echo "$rev")*/"$name"; do [ -f "$c" ] && { echo "$c"; return 0; }; done
   fi
-  local dst=$WORK/hf/$r/$rev/$name; [ -f "$dst" ] || { mkdir -p "${dst%/*}" && curl -fsSL --retry 3 ${HF_TOKEN:+-H "Authorization: Bearer $HF_TOKEN"} "https://huggingface.co/$r/resolve/$rev/$name" -o "$dst.part" && mv "$dst.part" "$dst"; } || return 1
+  local dst=$WORK/hf/$r/$rev/$name n k all=${name##*/}
+  if [[ $name =~ ^(.*)-00001-of-([0-9]{5})\.gguf$ ]]; then all=; n=$((10#${BASH_REMATCH[2]}))   # a split GGUF: every shard, same directory
+    for k in $(seq 1 $n); do all="$all $(printf '%s-%05d-of-%s.gguf' "${BASH_REMATCH[1]##*/}" "$k" "${BASH_REMATCH[2]}")"; done; fi
+  for k in $all; do local d=${dst%/*}/$k
+    [ -f "$d" ] || { mkdir -p "${d%/*}" && curl -fsSL --retry 3 ${HF_TOKEN:+-H "Authorization: Bearer $HF_TOKEN"} "https://huggingface.co/$r/resolve/$rev/$( [[ $name == */* ]] && echo "${name%/*}/" )${k##*/}" -o "$d.part" && mv "$d.part" "$d"; } || return 1
+  done
   echo "$dst"
 }
 gufo_up() {   # gufo_up on|off: Gufo's OpenAI server (gufo serve llm) in its release container, serving the job's "gufo" model; on = its drafting
@@ -665,23 +742,31 @@ gufo_up() {   # gufo_up on|off: Gufo's OpenAI server (gufo serve llm) in its rel
   for f in "$LOOM_SERVE_STATE"/*.pid; do [ -f "$f" ] && "$SV/stop.sh" "$(basename "$f" .pid)" >/dev/null 2>&1; done
   "$B/llamacpp_server.sh" --stop "$LLAMA_PORT" >/dev/null 2>&1
   command -v docker >/dev/null || { echo "no docker: the Gufo steps run its release container"; return 1; }
-  local img model draft spec ctx mf df args vols
+  local img model draft spec ctx proj mf df pf args vols m
   img=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('image') or '')"); model=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('model') or '')")
   draft=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('draft') or '')"); spec=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('speculative') or 'off')")
-  ctx=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('context') or 65536)")
+  ctx=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('context') or 65536)"); proj=$(q "print((j.get('gufo') or e.get('gufo') or {}).get('projector') or '')")
   [ -n "$img" ] && [ -n "$model" ] || { echo "job/experiment \"gufo\" needs image and model"; return 1; }
   mf=$(gufo_path "$model") || { echo "FAIL: gufo model $model"; return 1; }
   args="--model $mf --served-model-name gufo-card --context $ctx"
+  if [ -n "$proj" ]; then pf=$(gufo_path "$proj") || { echo "FAIL: gufo projector $proj"; return 1; }; args="$args --mmproj $pf"; fi
   if [ "$1" = on ] && [ "$spec" != off ]; then
     df=$(gufo_path "$draft") || { echo "FAIL: gufo draft $draft"; return 1; }
-    args="$args --speculative $spec --dflash-model $df --sessions 1"
+    if [ "$spec" = mtp ]; then args="$args --speculative mtp --mtp-model $df --sessions 1"; else args="$args --speculative $spec --dflash-model $df --sessions 1"; fi
   else args="$args --speculative off --sessions 4"; fi
-  # the container sees only the resolved files (an HF cache snapshot entry is a symlink into blobs/), read-only
-  local rmf rdf; rmf=$(readlink -f "$mf"); vols="-v $rmf:$rmf:ro"; [ -n "${df:-}" ] && { rdf=$(readlink -f "$df"); vols="$vols -v $rdf:$rdf:ro"; }
-  local rargs=${args//$mf/$rmf}; [ -n "${df:-}" ] && rargs=${rargs//$df/$rdf}
+  # read-only mounts at the same paths, so the server keeps the file names (a split GGUF finds its other shards beside the first):
+  # the whole HF hub for cache files (snapshot entries link into blobs/, which may link on into a deduplicating store), else each file's directory
+  local hub=${HF_HOME:-$HOME/.cache/huggingface}/hub rargs=$args; vols=
+  for m in "$mf" ${df:+"$df"} ${pf:+"$pf"}; do
+    local d=${m%/*}; [[ $m == "$hub"/* ]] && d=$hub
+    [[ $vols == *"-v $d:"* ]] || vols="$vols -v $d:$d:ro"   # one mount per directory (docker refuses a duplicate mount point)
+  done
   echo "$args" | sed -e "s#${HF_HOME:-$HOME/.cache/huggingface}/hub/#hfcache:#g" -e "s#$WORK/hf/#hf:#g" > "$out/gufo_args_$1.txt"
   { echo "image $img"; docker image inspect --format '{{index .RepoDigests 0}}' "${img%@*}" 2>/dev/null; docker run --rm "$img" gufo --version 2>/dev/null | head -3; } > "$out/gufo_version.txt"
-  { echo "model $model sha256 $(gufo_sha "$mf")"; [ -n "${df:-}" ] && echo "draft $draft sha256 $(gufo_sha "$df")"; } > "$out/gufo_model.txt"
+  { echo "model $model sha256 $(gufo_sha "$mf")"
+    if [[ $mf =~ -00001-of-([0-9]{5})\.gguf$ ]]; then local k sh; for k in $(seq 2 $((10#${BASH_REMATCH[1]}))); do
+      sh=${mf/-00001-of-/$(printf -- '-%05d-of-' "$k")}; echo "shard $k sha256 $(gufo_sha "$sh")"; done; fi
+    [ -n "${df:-}" ] && echo "draft $draft sha256 $(gufo_sha "$df")"; [ -n "${pf:-}" ] && echo "projector $proj sha256 $(gufo_sha "$pf")"; } > "$out/gufo_model.txt"
   "$B/wait_vram.sh" "gufo serve ($1)" 1024 180 "$out/vram_log.txt"
   mem_guard "gufo $1" || return 1
   step "gufo serve ($1): $(cat "$out/gufo_args_$1.txt")"
@@ -731,6 +816,17 @@ while [ "$qi" -lt "${#queue[@]}" ]; do
       "$T" "$here/.github/scripts/ab_decode.py" "$url" "${ids[@]}" --rounds "$p1" --think "${p2:-$TH}" --log "$out/ab.jsonl" 2>&1 | tee "$out/ab.log"
       res[$s]=$(grep -c SUMMARY "$out/ab.log")" variants measured"
       "$SV/stop.sh" abserve >/dev/null 2>&1;;
+    image)   # image:R  image time-to-first-token (image_ttft.py: the vision gate's images, a fresh pixel nonce per request), every variant in ONE loom-serve, R interleaved rounds
+      for f in "$LOOM_SERVE_STATE"/*.pid; do [ -f "$f" ] && "$SV/stop.sh" "$(basename "$f" .pid)" >/dev/null 2>&1; done
+      "$B/llamacpp_server.sh" --stop "$LLAMA_PORT" >/dev/null 2>&1
+      ms=(); ids=(); for v in $variants; do ms+=("$D/$v/pkg/model_ab.json"); ids+=("$cardid-$v"); done
+      nv=${#ms[@]}; abmem=$(( 11000000000 * nv + 4000000000 )); [ -n "$RDEV" ] && [ "$abmem" -gt "$mem" ] && abmem=$mem
+      [ -z "$RDEV" ] && [ "$mem" -gt "$abmem" ] && abmem=$mem   # a large model's packages: the job's budget for both
+      step "image TTFT: one loom-serve with $nv packages ($abmem bytes)"
+      "$SV/serve.sh" abserve "$PORT" amdgpu "$abmem" "${ms[@]}" | tail -2
+      "$T" "$B/image_ttft.py" "$url" "$(IFS=,; echo "${ids[*]}")" --rounds "${p1:-5}" --json "$out/image_ttft.json" 2>&1 | tee "$out/image_ttft.log" | grep -v "^round"
+      res[$s]=$(grep -q "^IMAGE_TTFT" "$out/image_ttft.log" && echo "$nv variants measured" || echo ERROR)
+      "$SV/stop.sh" abserve >/dev/null 2>&1;;
     extend)   # extend:TO:HAVE:ROT: methodology "sequential" (2+2 sessions -> 6+6 where a ratio is within 2 points of its reject threshold)
       more=$("$T" "$here/.github/scripts/ab_extend.py" "$out" --to "$p1" --have "$p2" --rot "${p3:-0}" 2> "$out/extend.log"); cat "$out/extend.log"
       queue+=($more); res[$s]="$(echo $more | wc -w) more sessions"
@@ -739,7 +835,14 @@ while [ "$qi" -lt "${#queue[@]}" ]; do
       serve_alone "$p1" || { res[$s]=ERROR; continue; }
       step "perf $p1 x $p2 ${p3:-} (thinking $TH)"
       for i in $(seq 1 "$p2"); do
-        (cd "$out" && "$T" "$B/perf.py" "$url" "$p1" --model "$cardid" --no-campaign --thinking "$TH" --repeat-rows "$rrows" --log "perf_$p1.jsonl" $([ "${p3:-}" = ctx ] && echo --decode-ctx 16000,124000 || echo ${p3:+--long}) | tail -1)
+        # An uplift pairs sessions: the k-th session of every variant decodes the same prompts (perf.py --seed), so
+        # drafting acceptance compares one text on both SDKs instead of the spread of fresh nonces.
+        seedargs=()
+        if [ "$uplift" = 1 ]; then
+          skey="${p1}:${p3:-short}"; pseeds[$skey]=$(( ${pseeds[$skey]:-0} + 1 ))
+          seedargs=(--seed "uplift-${p3:-short}-${pseeds[$skey]}-$i")   # 128-token 32k decode: the card's llama.cpp rows use the same workload
+        fi
+        (cd "$out" && "$T" "$B/perf.py" "$url" "$p1" --model "$cardid" --no-campaign --thinking "$TH" --repeat-rows "$rrows" --log "perf_$p1.jsonl" "${seedargs[@]}" $([ "${p3:-}" = ctx ] && echo --decode-ctx 16000,124000 || echo ${p3:+--long}) | tail -1)
       done
       echo "{\"session_end\": \"$p1\"}" >> "$out/perf_$p1.jsonl"   # one serve session ends (strix_ab_compare.py: per-session medians)
       "$T" "$here/.github/scripts/ab_decode.py" "$url" "$cardid" --rounds 2 --think "$TH" --log "$out/tps_$p1.jsonl" | grep SUMMARY
@@ -903,15 +1006,40 @@ print('gufo', k, [x.get(k) for x in r if x.get(k)], 'median', round(st.median(v)
         > "$out/determinism_${p1}_c$p2.log" 2>&1
       tail -3 "$out/determinism_${p1}_c$p2.log"; res[$s]=$(tail -1 "$out/determinism_${p1}_c$p2.log" | cut -c1-120);;
     ktest)
+      fam=$("$T" -c "import json, sys; print((json.load(open(sys.argv[1])).get('family') or {}).get('name') or '')" "$D/$p1/pkg/llm_config.json" 2>/dev/null)
+      if [ -n "$fam" ]; then   # a family generator's templates: their library's loom_test targets (kernel_tests.py), on the GPU
+        for f in "$LOOM_SERVE_STATE"/*.pid; do [ -f "$f" ] && "$SV/stop.sh" "$(basename "$f" .pid)" >/dev/null 2>&1; done
+        step "kernel tests $p1 ($fam templates)"; kt=$D/$p1/ktest; rm -rf "$kt"; mkdir -p "$kt"
+        tar xzf "${KIT[$p1]:-$SK/loom-port-llm/starter}/$fam/kernel_tests.tar.gz" -C "$kt" || { res[$s]=ERROR; continue; }
+        sdk_root "$p1" || { res[$s]=ERROR; continue; }   # the SDK the variant is served with (its templates' ABI)
+        "$T" "$B/kernel_tests.py" "$kt" "$(cd "$kt" && ls -d model/*/*/test | head -1)" --loom-test "$SDKR/.venv/bin/loom-test" --loom-link "$SDKR/.venv/bin/loom-link" \
+          --device amdgpu -o "$out/ktest_$p1.json" > "$out/ktest_$p1.log" 2>&1; rc=$?
+        tail -5 "$out/ktest_$p1.log" | cut -c1-240
+        tot=$(grep -oE "^[0-9]+/[0-9]+ passed" "$out/ktest_$p1.log" | tail -1)   # the PASS/FAIL prefix is what uplift_qualify.py read_gates reads
+        res[$s]="$([ $rc = 0 ] && [ -n "$tot" ] && [ "${tot%%/*}" = "$(echo "${tot#*/}" | cut -d' ' -f1)" ] && echo PASS || echo FAIL) ($tot; $fam templates)"; continue
+      fi
       grep -q '"catalog"' "$card/llm_config.json" && { res[$s]="SKIP (catalog package: no generated kernel tests)"; continue; }
+      [ "$carried" = 1 ] && { res[$s]="SKIP (a package from a kit not in this repo, fleet/carried.json: no generated kernel tests)"; continue; }
       serve_alone "$p1" >/dev/null 2>&1; for f in "$LOOM_SERVE_STATE"/*.pid; do [ -f "$f" ] && "$SV/stop.sh" "$(basename "$f" .pid)" >/dev/null 2>&1; done
       step "kernel tests $p1"; kt=$D/$p1/ktest; rm -rf "$kt"
       kenv=$(qv "$p1" "print(' '.join(f'{k}={x}' for k, x in (v.get('build') or {}).items()))")   # the variant's build env (e.g. GEMM_F16O) shapes the test cases too
       # the choices the knowledge base resolved for the rebuilt package (resolved.env of its llm_config.json: a model node's rules, not only the variant's build env) shape the cases too
       renv=$("$T" -c "import json, sys; print(' '.join(f'{k}={x}' for k, x in ((json.load(open(sys.argv[1])).get('resolved') or {}).get('env') or {}).items() if x is not None))" "$D/$p1/pkg/llm_config.json" 2>/dev/null)
+      # Test discovery resolves pkg/program relative to the config. Keep it within this variant.
+      if [ ! -f "$D/$p1/cfg.json" ]; then cp "$D/cfg.json" "$D/$p1/cfg.json" || exit 1; fi
+      # A package whose presets select different program sets (model.json "programs": e.g. chat-r9700 -> program/rdna4/):
+      # the cases test the llm.loom of the preset this runner serves (a fixture package whose program/ is that set's directory)
+      kpkg=$D/$p1/pkg; kcfg=$D/$p1/cfg.json
+      klib=$("$T" -c "import json, sys, pathlib; m = json.load(open(sys.argv[1])); p = m['presets'][sys.argv[2] or next(iter(m['presets']))]; prov = p.get('programs'); libs = ((m.get('programs') or {}).get(prov) or {}).get('libraries') or [] if isinstance(prov, str) else []; libs = [l['path'] if isinstance(l, dict) else l for l in libs]; print(next((l for l in libs if pathlib.Path(l).name == 'llm.loom'), ''))" "$kpkg/model.json" "$(pkg_preset "$kpkg/model.json")") || klib=""
+      if [ -n "$klib" ] && [ "$klib" != program/llm.loom ] && [ -f "$kpkg/$klib" ]; then
+        kfx=$D/$p1/kt-fixture; rm -rf "$kfx"; mkdir -p "$kfx/pkg"; cp "$kcfg" "$kfx/cfg.json"
+        for f in "$kpkg"/*; do b=$(basename "$f"); if [ "$b" = program ]; then ln -s "$kpkg/$(dirname "$klib")" "$kfx/pkg/program"; else ln -s "$f" "$kfx/pkg/$b"; fi; done
+        echo "kernel tests of $klib (the preset this runner serves)"; kpkg=$kfx/pkg; kcfg=$kfx/cfg.json
+      fi
       ( cd "${KIT[$p1]}" && env $renv $kenv LLM_DRAFT="$("$T" -c "import json, sys; print(json.dumps(json.load(open(sys.argv[1])).get('draft')))" "$D/$p1/pkg/llm_config.json")" \
-          "$T" make_kernel_tests.py "$([ -f "$D/$p1/cfg.json" ] && echo "$D/$p1/cfg.json" || echo "$D/cfg.json")" "$kt" ) > "$out/ktest_make_$p1.log" 2>&1 || { tail "$out/ktest_make_$p1.log"; res[$s]=ERROR; continue; }
-      "${KIT[$p1]}/run_kernel_tests.sh" "$D/$p1/pkg" "$kt" > "$out/ktest_$p1.log" 2>&1; rc=$?
+          "$T" make_kernel_tests.py "$kcfg" "$kt" ) > "$out/ktest_make_$p1.log" 2>&1 || { tail "$out/ktest_make_$p1.log"; res[$s]=ERROR; continue; }
+      "${KIT[$p1]}/run_kernel_tests.sh" "$kpkg" "$kt" > "$out/ktest_$p1.log" 2>&1; rc=$?
+      mkdir -p "$out/ktest_err_$p1"; cp "$kt"/err*.txt "$out/ktest_err_$p1/" 2>/dev/null; [ -d "$kt/each" ] && cp "$kt"/each/*.err "$out/ktest_err_$p1/" 2>/dev/null   # loom-test diagnostics (a device fault's per-case runs)
       grep -v "^PASS" "$out/ktest_$p1.log" | tail -15
       tot=$(grep -oE "^[0-9]+/[0-9]+ passed" "$out/ktest_$p1.log" | tail -1)
       res[$s]="$([ $rc = 0 ] && [ -n "$tot" ] && [ "${tot%%/*}" = "$(echo "${tot#*/}" | cut -d' ' -f1)" ] && echo PASS || echo FAIL) ($tot; $(grep -c '^SKIP' "$out/ktest_$p1.log") skipped)";;
@@ -923,7 +1051,8 @@ print('gufo', k, [x.get(k) for x in r if x.get(k)], 'median', round(st.median(v)
       ( cd "${KIT[$p1]}/vision/tests" && bash run_tests.sh ) > "$out/vtest_$p1.log" 2>&1; rc=$?
       # the whole encoder: a safetensors package reads the checkpoint's tensors (CFG.json CHECKPOINT), a GGUF package its mmproj
       eargs=$("$T" -c "import json,sys; c=json.load(open(sys.argv[1])); v=c['vision']; print(sys.argv[1] + ' ' + c['weights']['files'][0] if v.get('source') == 'safetensors' else v['mmproj'])" "$D/$p1/pkg/llm_config.json")
-      ( cd "${KIT[$p1]}/vision" && "$T" test_encoder.py --nowrite $eargs "${vh%x*}" "${vh#*x}" ) > "$out/vtest_encoder_$p1.log" 2>&1
+      venv_env=$("$T" -c "import json,sys; print(' '.join(f'{k}={v}' for k, v in (json.load(open(sys.argv[1])).get('resolved') or {}).get('env', {}).items() if k.startswith('VISION_')))" "$D/$p1/pkg/llm_config.json")
+      ( cd "${KIT[$p1]}/vision" && env $venv_env "$T" test_encoder.py --nowrite $eargs "${vh%x*}" "${vh#*x}" ) > "$out/vtest_encoder_$p1.log" 2>&1   # the package's resolved vision choices
       tail -3 "$out/vtest_encoder_$p1.log"
       grep -q "^ENCODER PASS" "$out/vtest_encoder_$p1.log" || rc=1
       res[$s]="$([ $rc = 0 ] && echo PASS || echo FAIL) ($(grep -c '^PASS' "$out/vtest_$p1.log") kernel cases passed, $(grep -c '^FAIL\|^COMPILE' "$out/vtest_$p1.log") failed; encoder $vh: $(grep -o '^ENCODER [A-Z]*' "$out/vtest_encoder_$p1.log" | tail -1))";;
@@ -933,8 +1062,13 @@ print('gufo', k, [x.get(k) for x in r if x.get(k)], 'median', round(st.median(v)
       LLAMACPP_DIR=${LLAMACPP_DIR:-$("$B/fetch_llamacpp.sh" "$WORK/llamacpp" "$tag" | tail -1)}; export LLAMACPP_DIR
       ( unset LLAMA_SPEC; "$B/llamacpp_server.sh" "$gguf" "$LLAMA_PORT" 1 8192 | tail -1 ) || { res[$s]=ERROR; continue; }
       step "logits $p1 (bundle $GUFO_BUNDLE)"
+      budget_args=()
+      if [ -n "$RDEV" ] && [ -f "$GUFO_BUNDLE/embed_probe_memory_bytes" ]; then
+        vmem=$(qv "$p1" "print(v.get('memory_bytes') or '$mem')")
+        if [[ "$vmem" =~ ^[1-9][0-9]*$ ]]; then budget_args=(--memory-bytes "$vmem"); fi
+      fi
       "$T" "$here/.github/scripts/logits_check.py" "$D/$p1/pkg" "$out/logits_$p1.json" --bundle "$GUFO_BUNDLE" --llama "$lurl" --llama-stop "$B/llamacpp_server.sh --stop $LLAMA_PORT" --prompts "${p2:-6}" --preset "$(pkg_preset "$D/$p1/pkg/model.json")" \
-        > "$out/logits_$p1.log" 2>&1; rc=$?
+        "${budget_args[@]}" > "$out/logits_$p1.log" 2>&1; rc=$?
       tail -3 "$out/logits_$p1.log" | cut -c1-300
       "$B/llamacpp_server.sh" --stop "$LLAMA_PORT" >/dev/null 2>&1
       res[$s]=$(grep -h "^LOGITS" "$out/logits_$p1.log" | tail -1 | cut -c1-300); [ -n "${res[$s]}" ] || res[$s]="ERROR rc=$rc";;
@@ -961,6 +1095,11 @@ print("SMOKE", "PASS" if t else "FAIL", repr(t[:80]))
 sys.exit(0 if t else 1)
 PY
       res[$s]=$(tail -1 "$out/smoke_$p1.log" | cut -c1-200); [ -n "${res[$s]}" ] || res[$s]=ERROR;;
+    overcapacity)
+      serve_alone "$p1" || { res[$s]=ERROR; continue; }
+      "$T" "$B/ctx_admit.py" "$D/$p1/pkg" "$url" --preset "$(pkg_preset "$D/$p1/pkg/model.json")" \
+        --over-capacity --out "$out/overcapacity_$p1.json" > "$out/overcapacity_$p1.log" 2>&1
+      res[$s]=$([ $? = 0 ] && echo PASS || echo FAIL);;
     func)
       serve_alone "$p1" || { res[$s]=ERROR; continue; }
       step "functional checks $p1"
@@ -1015,6 +1154,11 @@ PY
         LLAMACPP_DIR=${LLAMACPP_DIR:-$("$B/fetch_llamacpp.sh" "$WORK/llamacpp" "$tag" | tail -1)}; export LLAMACPP_DIR LLAMA_CACHE_BUILD=$tag
       fi
       export LOOM_KIT=${KIT[$p1]}
+      if [ "$carried" = 1 ]; then   # carried (fleet/carried.json): no kit models the package's chat program; its renderers/<call_format> does
+        cf=$("$T" -c "import json,sys; print((json.load(open(sys.argv[1])).get('chat') or {}).get('call_format') or '-')" "$D/$p1/pkg/llm_config.json")
+        [ -f "$B/renderers/$cf/chat_probe.py" ] || { res[$s]="ERROR: carried package with call_format '$cf' has no renderers/$cf"; echo "RESULT $job $s: ${res[$s]}"; continue; }
+        export LOOM_KIT=$B/renderers/$cf
+      fi
       # The reference outputs are invariant inputs: they are restored before gates.sh runs, so a run whose requests are all cached never loads the
       # reference engine (vLLM was 72 % of a typical job). The committed store .github/devlab/reference_cache/<org>__<repo>__<ENGINE>.tgz
       # (skills/loom-benchmark/scripts/reference_cache.py), automatically: ENGINE = vllm-<VERSION> for a safetensors package (its checkpoint's repo),
@@ -1037,8 +1181,17 @@ PY
         tar -xzf "$here/$rcache" -C "$D/$p1/bench" && echo "reference cache restored from $rcache"
       fi
       nref0=$("$T" "$B/reference_cache.py" count "$D/$p1/bench" 2>/dev/null || echo 0)
+      # A package whose own GGUF llama.cpp cannot load (reference_models.json, keyed by its checkpoint): the reference loads the
+      # publisher's mainline-layout file of the same tensors, sha256-pinned and fetched once per runner, and its answers are keyed by that file.
+      rgguf=$gguf; rref=
+      if [ -z "$safetensors" ]; then
+        rref=$("$T" "$B/reference_model.py" "$D/$p1/pkg" --cache "$WORK/reference-gguf" --tag "$tag" 2> "$out/reference_model_$p1.log") \
+          || { tail -2 "$out/reference_model_$p1.log"; res[$s]="ERROR: reference GGUF ($(tail -1 "$out/reference_model_$p1.log" | cut -c1-200))"; echo "RESULT $job $s: ${res[$s]}"; continue; }
+        [ -n "$rref" ] && { rgguf=$rref; cat "$out/reference_model_$p1.log"; }
+      fi
       step "gates $p1 LEVEL=$p2"
-      ( unset LLAMA_SPEC; FORCE=1 LEVEL=$p2 "$B/gates.sh" "$D/$p1/pkg" "$url" "$gguf" "$D/$p1/bench" "$LLAMA_PORT" ) > "$out/gates_$p1.out" 2>&1; rc=$?
+      ( unset LLAMA_SPEC; [ -n "$rref" ] && export REFERENCE_GGUF=$rref
+        FORCE=1 LEVEL=$p2 "$B/gates.sh" "$D/$p1/pkg" "$url" "$rgguf" "$D/$p1/bench" "$LLAMA_PORT" ) > "$out/gates_$p1.out" 2>&1; rc=$?
       mkdir -p "$out/gates_$p1"; cp "$D/$p1"/bench/gates.json "$D/$p1"/bench/gates_*.log "$out/gates_$p1/" 2>/dev/null
       if [ -n "$safetensors" ]; then   # the card's reference statement, install/load/memory logs of the vLLM reference
         cp "$D/$p1"/bench/reference.json "$D/vllm-state"/vllm-*.{log,mem,json} "$out/gates_$p1/" 2>/dev/null

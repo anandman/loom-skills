@@ -59,7 +59,7 @@ def case_source(tokens, capture):
         for x in ("k16", "v16"):
             lines.append(f'  %{x} = check.file.read.npy path("{x}_{tokens}.npy") : tensor<{tokens}x{WIDTH}xf16>')
     lines += [f"  %o = check.generate.fill value(0.0) : tensor<{tokens}x{WIDTH}xf32>",
-              f"  kernel.launch @v_attn_64x16_s1024_0_0_0_kv16[%t](%t, %gw, %q, %k16, %v16, %o) : [index](index, index, tensor<{tokens}x{WIDTH}xf32>, tensor<{tokens}x{WIDTH}xf16>, tensor<{tokens}x{WIDTH}xf16>, tensor<{tokens}x{WIDTH}xf32>)"]
+              f"  kernel.launch @v_attn_64x16_s1024_0_kv16[%t](%t, %gw, %q, %k16, %v16, %o) : [index](index, index, tensor<{tokens}x{WIDTH}xf32>, tensor<{tokens}x{WIDTH}xf16>, tensor<{tokens}x{WIDTH}xf16>, tensor<{tokens}x{WIDTH}xf32>)"]
     if capture:
         lines.append(f'  check.file.write.npy value(%o) path("got_{tokens}.npy") mode(always) : tensor<{tokens}x{WIDTH}xf32>')
     lines += ["  check.return", "}"]
@@ -81,8 +81,8 @@ def pack_case_source(tokens):
 
 def prepare(directory):
     os.makedirs(directory, exist_ok=True)
-    _, kernel = G.attention(DIM, HEADS, WIDTH, 0, 0, 0, SCALE, packed_kv=True)
-    _, pack = G.attention_pack_kv_f16()
+    _, kernel = G.attention_flash64(HEADS, WIDTH, SCALE)
+    _, pack = G.attention_pack_kv_f16(WIDTH)
     with open(os.path.join(directory, "large.loom"), "w") as f:
         f.write(kernel + "\n" + pack + "\n" + "\n".join(case_source(t, True) for t in SIZES))
     with open(os.path.join(directory, "bench.loom"), "w") as f:

@@ -66,8 +66,12 @@ card=$WORK/_card_$(echo "$repo" | tr "/" "_"); rev=$(curl -fsS --retry 3 "https:
 base=https://huggingface.co/$repo/resolve/$rev
 if [ "$rev" = main ] || [ "$(cat "$card/.fetched" 2>/dev/null)" != "$rev" ]; then
   step "fetch $repo"; rm -rf "$card"
-  HF_HOME="$WORK/hf-home" HF_HUB_CACHE="$WORK/hf-home/hub" "$root/.venv/bin/loom-fetch" "$base/model.json" --no-input --materialize=copy --cache "$WORK/fetch-cache" --output="$card" || { echo "FAIL: loom-fetch"; exit 1; }
+  # a card with several presets (chat, chat-r9700, ...) needs one named: the first, as devlab_perf.sh does
+  pf=$(curl -fsSL --retry 3 "$base/model.json" | python3 -c "import json,sys; p=list(json.load(sys.stdin)['presets']); print('--preset=' + p[0] if len(p) > 1 else '')")
+  HF_HOME="$WORK/hf-home" HF_HUB_CACHE="$WORK/hf-home/hub" "$root/.venv/bin/loom-fetch" "$base/model.json" $pf --no-input --materialize=${FETCH_MATERIALIZE:-auto} --cache "$WORK/fetch-cache" --output="$card" || { echo "FAIL: loom-fetch"; exit 1; }
   curl -fsSL --retry 3 "$base/llm_config.json" -o "$card/llm_config.json" || exit 1
+  # auto hardlinks the weights out of the cache (one copy on disk, as devlab_perf.sh); a symlink fallback is copied before the cache goes
+  find "$card" -type l | while read -r l; do t=$(readlink -f "$l"); case "$t" in "$WORK/fetch-cache"/*|"$WORK/hf-home"/*) cp --remove-destination "$t" "$l" || exit 1;; esac; done || { echo "FAIL: materializing shared files"; exit 1; }
   rm -rf "$WORK/fetch-cache" "$WORK/hf-home"; echo "$rev" > "$card/.fetched"
 fi
 
@@ -134,6 +138,9 @@ print(' '.join(a))")
   ( cd "$K" && env $envs "$T" build.py "$D/cfg.json" "$pkg" --tokenizer "$card/tokenizer.json" $args $extra ) > "$out/build.log" 2>&1 \
     || { tail -30 "$out/build.log"; echo "FAIL: build"; exit 1; }
   tail -5 "$out/build.log"
+  # a rebuild can pin another SDK than the card (a family generator's templates, e.g. qwen4exp on hrx-loom 0.3.0): serve and gate with it
+  root=$("$SV/ensure_sdk.sh" "$WORK/loom" "$pkg/llm_config.json") || exit 1
+  export LOOM_ROOT=$root VENV=$root/.venv; T=$root/.tools/bin/python; echo "SDK for the rebuilt package: $root"
   for f in "$card"/program/*.loom; do cmp -s <(tail -n +2 "$f") <(tail -n +2 "$pkg/program/$(basename "$f")") && echo "same as the card: $(basename "$f")" || echo "differs from the card: $(basename "$f")"; done
 else
   mkdir -p "$pkg"; cp -r "$card/program" "$card/model.json" "$card/tokenizer.json" "$card"/*.loom "$pkg/" 2>/dev/null
@@ -174,9 +181,12 @@ for s in $steps; do
   IFS=: read -r kind p1 p2 <<< "$s"
   case $kind in
     ktest)
-      if [ -f "${LOOM_KIT:-/nonexistent}/catalog_tests.tar.gz" ]; then   # a catalog package: its own loom_test targets, translated from Bazel (kernel_tests.py), on the GPU
+      ttar=${LOOM_KIT:-/nonexistent}/catalog_tests.tar.gz
+      fam=$("$T" -c "import json; print((json.load(open('$pkg/llm_config.json')).get('family') or {}).get('name') or '')")
+      [ -f "$ttar" ] || [ -z "$fam" ] || ttar=${LOOM_KIT:-$ST}/$fam/kernel_tests.tar.gz   # a family generator's templates: their library's tests
+      if [ -f "$ttar" ]; then   # a catalog package: its own loom_test targets, translated from Bazel (kernel_tests.py), on the GPU
         step "catalog kernel tests (kernel_tests.py, --device amdgpu)"
-        kt=$D/catalog_tests; rm -rf "$kt"; mkdir -p "$kt"; tar xzf "$LOOM_KIT/catalog_tests.tar.gz" -C "$kt"
+        kt=$D/catalog_tests; rm -rf "$kt"; mkdir -p "$kt"; tar xzf "$ttar" -C "$kt"
         tdir=$(cd "$kt" && ls -d model/*/*/test | head -1)
         "$T" "$B/kernel_tests.py" "$kt" "$tdir" --loom-test "$root/.venv/bin/loom-test" --loom-link "$root/.venv/bin/loom-link" --device amdgpu \
           -o "$out/ktest.json" > "$out/ktest.log" 2>&1; rc=$?

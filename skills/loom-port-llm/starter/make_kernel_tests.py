@@ -40,6 +40,7 @@ def q8_ref(xs):
 
 
 cfg = json.load(open(sys.argv[1])); out = sys.argv[2]; os.makedirs(out, exist_ok=True)
+def QS(c): return c.get("q_scale") or 1.0   # granite: the score scale folded into the stored queries (gen_llm.qk_rope)
 from formats import split_parts, SPLIT  # noqa: E402
 if (cfg.get("source") or {}).get("kind") == "safetensors":   # an HF checkpoint (inspect_safetensors.py): its own bytes, numpy references
     import st_tensors
@@ -542,7 +543,7 @@ for p, b_ in zip("qkv", (bq, bk, bv)):
 B_DECL = "".join(f'  %b{p} = check.file.read.npy path("b_{p}.npy") : tensor<{BW[p]}xf32>\n' for p in BIAS)
 B_ARGS = "".join(f", %b{p}" for p in BIAS)
 B_TYPES = "".join(f", tensor<{BW[p]}xf32>" for p in BIAS)
-qe = rope(norm(q + bq, qn) if cfg["qk_norm"] else q + bq)
+qe = QS(cfg) * rope(norm(q + bq, qn) if cfg["qk_norm"] else q + bq)
 info = np.zeros((t, 4), np.int32); info[:, 1] = pos
 for n, a in [("r_q", q.reshape(t, -1)), ("r_k", k.reshape(t, -1)), ("r_v", v.reshape(t, -1)), ("r_qn", qn.astype(np.float32)), ("r_kn", kn.astype(np.float32)), ("r_qe", qe.reshape(t, -1).astype(np.float32)), ("r_info", info), ("r_orig", np.zeros(64, np.int32))]: save(n, a)
 cases.append(f"""check.case public @qk_rope {{
@@ -578,10 +579,12 @@ t = 3
 head_name = "output.weight" if "output.weight" in T else "token_embd.weight"
 Wh = deq(head_name).astype(np.float64)
 _PKG_TEXT = []
+_PKG_PROPOSAL_COUNTS = False
 
 
 def _pkg_llm_text():
     """The generated llm.loom of the package under test (next to the config, or in a build dir beside it), or None."""
+    global _PKG_PROPOSAL_COUNTS
     if _PKG_TEXT:
         return _PKG_TEXT[0]
     import glob
@@ -594,6 +597,13 @@ def _pkg_llm_text():
             if text is None:   # a split library (split_library.py): the program file and its kernel files
                 import split_library
                 text = split_library.library_text(os.path.dirname(f), os.path.basename(f))
+                service = os.path.join(os.path.dirname(f), "service.loom")
+                if os.path.isfile(service):
+                    with open(service, encoding="utf-8") as roles:
+                        _PKG_PROPOSAL_COUNTS = any(
+                            "func.def public @text_publish_epoch_v1(" in line and "%proposal_counts: buffer" in line
+                            for line in roles
+                        )
     _PKG_TEXT.append(text)
     return text
 
@@ -604,6 +614,26 @@ import re as _re_hp  # noqa: E402
 HEAD_PIECE_SETS = [(m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4)), m.group(5), m.group(6), m.group(7))
                    for m in _re_hp.finditer(r"// head pieces: (\S+) rows=(\d+) piece=(\d+) n=(\d+) fmt=(\w+) suffix=(\S*) on (%\w+)", _pkg_llm_text() or "")]
 VHEAD = next((p for p in HEAD_PIECE_SETS if p[6] == "%weights"), None)   # the verified head is a load-time Q8_0 copy of a BF16 head
+# The paged KV arena's V layout of the package under test. This kit stores V position-major (a position's KVH x D
+# values, like K). A program whose KV store writes each 16-position page of V transposed (vt_pages.py: the published
+# SDK 0.3.0 Strix program of unsloth-Qwen3.5-35B-A3B-loom, from an optimization kit outside this repository) reads V
+# that way in its attention kernels: the cases that write K/V straight into an arena write it in the package's layout
+# (kv_arena), or every flash case fails on the layout alone.
+import vt_pages  # noqa: E402
+VT_PAGES = vt_pages.is_vt(_pkg_llm_text() or "") == (KVH, D)
+
+
+def kv_arena(a):
+    """A layer-0 KV arena written position-major (planes K, V; any shape that reshapes to 2 x positions x KVH*D) as the
+    flat f16 array the package's kernels read: unchanged, or with every 16-position page of the V plane transposed."""
+    a = np.asarray(a)
+    if not VT_PAGES:
+        return a.reshape(-1)
+    assert a.ndim != 3 or a.shape[2] == KVH * D, "a V^T arena has no wider layer kind's stride"
+    kv = a.reshape(2, -1, KVH * D)
+    assert kv.shape[1] % 16 == 0, "a V^T arena holds whole 16-position pages"
+    vt = kv[1].reshape(-1, 16, KVH * D).transpose(0, 2, 1)
+    return np.concatenate([kv[0].reshape(-1), np.ascontiguousarray(vt).reshape(-1)])
 
 
 def q8_rows_dot(W, xs, rows=8192):
@@ -677,6 +707,8 @@ if not _sc and os.environ.get("FINAL_SOFTCAP", "0") not in ("", "0"):   # gen_ll
 if _sc:
     _ls = cfg.get("logit_scale") or 1.0
     row = np.where(np.arange(CH * 128) < cfg["vocab"], _sc * np.tanh(lg[0] * (_ls / _sc)), lg[0])
+elif cfg.get("logit_divisor"):   # granite: the exported row is the logits divided by granite.logit_scale (padded columns stay)
+    row = np.where(np.arange(CH * 128) < cfg["vocab"], lg[0] / np.float32(cfg["logit_divisor"]), lg[0])
 else:
     row = lg[0]
 exp_out[region:region + CH * 128] = row
@@ -690,7 +722,7 @@ cases.append(f"""check.case public @logits_export {{
   %expect = check.file.read.npy path("lx_out.npy") : tensor<{exp_out.size}xf32>
   %out = check.generate.fill value(0.0) : tensor<{exp_out.size}xf32>
   kernel.launch @g_logits_export[%spans](%spans, %slots, %meta, %logits, %out) : [index](index, index, tensor<{lm.size}xi32>, tensor<{LS}x{CH * 128}xf32>, tensor<{exp_out.size}xf32>)
-  check.expect.close actual(%out) expected(%expect) atol({"1.0e-3" if _sc else "0.0"}) rtol({"1.0e-3" if _sc else "0.0"}) nan(different) : tensor<{exp_out.size}xf32>
+  check.expect.close actual(%out) expected(%expect) atol({"1.0e-3" if _sc or cfg.get("logit_divisor") else "0.0"}) rtol({"1.0e-3" if _sc or cfg.get("logit_divisor") else "0.0"}) nan(different) : tensor<{exp_out.size}xf32>
   check.return
 }}
 """)
@@ -726,7 +758,7 @@ pos = np.arange(t)
 gate_kind = cfg.get("attn_gate", False)
 q = rng.standard_normal((t, QH, D)).astype(np.float32); k = rng.standard_normal((t, KVH, D)).astype(np.float32)
 v = rng.standard_normal((t, KVH, D)).astype(np.float32); gate = rng.standard_normal((t, QH, D)).astype(np.float32)
-qr = rope(norm(q + bq, qn) if cfg["qk_norm"] else q + bq); kr = rope(norm(k + bk, kn) if cfg["qk_norm"] else k + bk)
+qr = QS(cfg) * rope(norm(q + bq, qn) if cfg["qk_norm"] else q + bq); kr = rope(norm(k + bk, kn) if cfg["qk_norm"] else k + bk)
 # the paged KV cache holds F16 K and V: with large biases (k up to |130|) their rounding moves the output past atol
 kr, vs = (a.astype(np.float16).astype(np.float32) for a in (kr, v + bv))
 att = np.zeros((t, QH, D))
@@ -840,6 +872,7 @@ def prefill_cont_case(li, p0, t, pad, tag, qscale=1.0):
     va = rng.standard_normal((n, KVH, D)).astype(np.float32)
     qr_ = norm(qa, qn_) if cfg["qk_norm"] else qa; kr_ = norm(ka, kn_) if cfg["qk_norm"] else ka
     if rp: qr_, kr_ = rope(qr_, at=allpos), rope(kr_, at=allpos)
+    qr_ = QS(cfg) * qr_   # the kernel scales the stored queries whether or not it rotates
     kf = kr_.astype(np.float16).astype(np.float64); vf = va.astype(np.float16).astype(np.float64)
     live = np.ones(t, bool); live[t - pad:] = False
     att = np.zeros((t, QH, D))
@@ -920,7 +953,7 @@ from gen_gdn import single_form  # noqa: E402  the recurrence form gen_llm.py bu
 single_form(_draft.get("kind"))
 _seg = bool(_draft.get("kind") and D in (64, 128) and KVH <= 2)   # gen_llm.seg_tokens(): drafting builds with few KV heads take the segment path
 _gqa = attn_rules.gqa(bool(_draft.get("kind")), _seg, D) and attn_rules.paged(attn_rules.UNROLL) and attn_rules.butterfly(attn_rules.UNROLL)
-if _gqa and D == 128 and os.environ.get("PREFILL_CONT", "1") != "0":
+if _gqa and D in (64, 128) and os.environ.get("PREFILL_CONT", "1") != "0":
     prefill_cont_case(A0, attn_rules.ATTN_GQA_FROM + 200, 16, 0, "pc_gqa")
 if cfg.get("attn_sinks") and os.environ.get("PREFILL_CONT", "1") != "0":
     _sl = cfg.get("sliding_layers") or []
@@ -965,7 +998,7 @@ def seg_case(li):
             sc = k_ @ q[i, hh].astype(np.float64) / np.sqrt(D); pr = np.exp(sc - sc.max())
             att[i, hh] = pr @ v_ / pr.sum()
     tag = f"seg_batch_{li}"
-    for nn, a in [("q", q.reshape(t, -1)), ("info", info), ("orig", orig), ("arena", arena.reshape(-1)), ("o", att.reshape(t, -1).astype(np.float32))]:
+    for nn, a in [("q", q.reshape(t, -1)), ("info", info), ("orig", orig), ("arena", kv_arena(arena)), ("o", att.reshape(t, -1).astype(np.float32))]:
         save(f"{tag}_{nn}", a)
     print(f"{tag}: {t} tokens in {R} rows (span {TS}), positions {SEG_MIN - 3}..{SEG_MIN + 100}")
     QD, S = QH * D, 64
@@ -1788,6 +1821,7 @@ if os.environ.get("GEMM_TESTS", "1") == "1":
     pa_wn = (rng.standard_normal(H) * np.array([3e3])).astype(np.float32)
     def _rms(v, e): return v / np.sqrt((v.astype(np.float64) ** 2).mean(-1, keepdims=True) + e)
     pa_r = (_rms(pa_y, cfg.get("post_norm_eps", 1e-8)) * pa_wp) if cfg.get("post_norms") else pa_y
+    pa_r = pa_r * (cfg.get("residual_scale") or 1.0)   # granite: the branch is scaled before it joins the residual
     pa_xe = (pa_x + pa_r).astype(np.float32)
     pa_h = (_rms(pa_xe, eps) * pa_wn).astype(np.float32)
     pa_e = np.clip(np.frexp(np.abs(pa_h).max(1))[1] - 1 - 13, 0, 100)
@@ -2240,7 +2274,7 @@ def attention_span_case(tag, sliding, p0=None, t=None):
     info = np.zeros((t, 4), np.int32); info[:, 1] = p0 + np.arange(t); info[:, 2] = 1
     for n, a in [("q", q.reshape(t, -1)), ("g", gate.reshape(t, -1)), ("info", info), ("orig", orig),
                  ("sinks", sinks if sinks is not None else np.zeros(QH, np.float32)),
-                 ("arena", np.concatenate([kvk.reshape(-1), kvv.reshape(-1)])), ("o", att.reshape(t, -1).astype(np.float32))]:
+                 ("arena", kv_arena(np.concatenate([kvk.reshape(-1), kvv.reshape(-1)]))), ("o", att.reshape(t, -1).astype(np.float32))]:
         save(f"{tag}_{n}", a)
     S = 64
     gv, gt = ("%sinks", f"tensor<{QH}xf32>") if sinks is not None else ("%g" if gate_kind else "%q", f"tensor<{t}x{QD}xf32>")
@@ -2765,7 +2799,7 @@ def flash_cases(kern, D, KVH, width, scale, WIN, tag=""):
     if WIN:   # sliding layers: key j visible from position p when p - WIN < j <= p (llama.cpp LLAMA_SWA_TYPE_STANDARD)
         ow = gated(flash_ref(qd, kk, vv, info[:, 1], WIN), gg)
         save("f_ow" + tag, ow.reshape(t, QD).astype(np.float32))
-    for n, a in [("f_arena", arena.reshape(-1)), ("f_q", qq.reshape(t, QD)), ("f_g", gg.reshape(t, QD)), ("f_orig", orig),
+    for n, a in [("f_arena", kv_arena(arena)), ("f_q", qq.reshape(t, QD)), ("f_g", gg.reshape(t, QD)), ("f_orig", orig),
                  ("f_info", info), ("f_o", o.reshape(t, QD).astype(np.float32))]:
         save(n + tag, a)
     # Two rows in one prefill: row 1 at tokens 0-39 (positions 984-1023), row 0 (the keys above) at tokens 40-111
@@ -2784,7 +2818,7 @@ def flash_cases(kern, D, KVH, width, scale, WIN, tag=""):
     for r, kr, vr in ((0, kk, vv), (1, k2[0], k2[1])):
         sel = row == r; om[sel] = gated(flash_ref(qmd[sel], kr, vr, pos[sel]), gm[sel])
     om[~covered_tokens(info_m)] = 0
-    for n, a in [("f_arena_m", arena_m.reshape(-1)), ("f_q_m", qm.reshape(tm, QD)), ("f_g_m", gm.reshape(tm, QD)),
+    for n, a in [("f_arena_m", kv_arena(arena_m)), ("f_q_m", qm.reshape(tm, QD)), ("f_g_m", gm.reshape(tm, QD)),
                  ("f_orig_m", orig_m), ("f_info_m", info_m), ("f_o_m", om.reshape(tm, QD).astype(np.float32))]:
         save(n + tag, a)
     cases.append(flash_case(f"flash_prefill_rows{tag}", "_m", tm, 2 * pool, len(orig_m)))
@@ -2808,7 +2842,7 @@ if os.environ.get("FLASH_TESTS", "1") == "1" and not cfg.get("attn_sinks") and (
     for r in range(3):
         orig_a[10 * r + 8] = 4 * (30 + r * blk_a)
         orig_a[30 + r * blk_a:30 + (r + 1) * blk_a] = r * 64 + np.arange(blk_a) % 64
-    save("f_arena_a", arena_a.reshape(-1)); save("f_orig_a", orig_a)
+    save("f_arena_a", kv_arena(arena_a)); save("f_orig_a", orig_a)
 
     def epoch_info(spans):
         """info rows of an epoch: SPANS = [(row, first position, tokens)]; a row of None is dead padding."""
@@ -3087,7 +3121,7 @@ kernel.def export("test_copy_rows") @test_copy_rows(%rows: index) {
         QD = QH * D
         last = 1024 + (diff_from if diff_from is not None else p0 + n)   # row 1's first arena slot that differs
         ab = arena_a.copy(); ab[:, last:2 * 1024] = (rng.standard_normal(ab[:, last:2 * 1024].shape) * 3).astype(np.float16)
-        save(f"f_arena_m{tag}", ab.reshape(-1))
+        save(f"f_arena_m{tag}", kv_arena(ab))
         info3 = epoch_info([(1, p0, n)]); t = len(info3)
         cmp_n = compare or n   # rows compared: the first CMP_N tokens
         info = np.zeros((t, 4), np.int32); info[:, :3] = info3
@@ -3133,7 +3167,7 @@ kernel.def export("test_copy_rows") @test_copy_rows(%rows: index) {
     # reach the output (0 * NaN): the run (row 1, positions 301-400) ends one token into a block, over an arena whose row-1
     # keys and values past position 400 are NaN.
     arena_nan = arena_a.copy(); arena_nan[:, 1024 + 401:2 * 1024] = np.nan
-    save("f_arena_nan", arena_nan.reshape(-1))
+    save("f_arena_nan", kv_arena(arena_nan))
     info_n = epoch_info([(1, 301, 100), (None, 0, 12)])
     q_n = (rng.standard_normal((len(info_n), QH, D)) * 2.5).astype(np.float32); g_n = rng.standard_normal(q_n.shape).astype(np.float32)
     o_n = aliased_ref(q_n.astype(np.float16).astype(np.float64), info_n)
@@ -3777,7 +3811,7 @@ if True:   # coverage: a case for every kernel the package launches
         else:
             print(f"coverage: no {_m['fmt']} tensor with K={_m['K']} maps to {_k}")
     import ktest_spec  # noqa: E402  speculative-decoding bookkeeping (token info, spec rows / acceptance, the MTP drafter's kernels)
-    cases += ktest_spec.cases(_pkg_llm_text(), save, np.random.default_rng(13), KS)
+    cases += ktest_spec.cases(_pkg_llm_text(), save, np.random.default_rng(13), KS, _PKG_PROPOSAL_COUNTS)
     _todo = pkg_launched() - cases_launched()
     _brng = np.random.default_rng(17)
     import ktest_more  # noqa: E402  norms, MoE router / combine / inputs, the Gemma 4 assistant's kernels, read off the package's kernels
@@ -3981,6 +4015,9 @@ if True:   # coverage: a case for every kernel the package launches
     cases += ktest_variants.clones(cases, _lib + _helpers, pkg_launched() - cases_launched(), save, KS, lambda f: np.load(os.path.join(out, f)))
     for _k in sorted(pkg_launched() - cases_launched()):
         print(f"coverage: no case launches {_k}")
+if os.environ.get("PLE_STREAM") == "1" and cfg.get("ple"):   # choice memory.ple_stream: g_ple_prep reads staged rows; g_ple_req writes the read records
+    import ple_stream  # noqa: E402
+    cases = ple_stream.kernel_cases(cfg, cases, out, KS, _pkg_llm_text())
 if flash2_deep_from(cfg):   # gen_llm.py launches the deep pairs' kernel after every one-tile prefill flash launch
     cases = [re.sub(r"^( *)kernel\.launch @g_attention_flash2\[(.*)$", r"\g<0>\n\1kernel.launch @g_attention_flash2_deep[\2", c,
                     flags=re.M) for c in cases] + DEEP_CASES   # these launch the two kernels as they test them

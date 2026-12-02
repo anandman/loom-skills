@@ -37,28 +37,36 @@ for D, NH, S, offs, scale, win, gh, gw in [(64, 12, 768, (0, 0, 0), 1.0, 0, 7, 9
     ref = np.concatenate([attn_ref(q[:, offs[0] + h * D: offs[0] + (h + 1) * D], k[:, offs[1] + h * D: offs[1] + (h + 1) * D], v[:, offs[2] + h * D: offs[2] + (h + 1) * D], scale, mask) for h in range(NH)], 1)
     c = V.Case(f"t_{nm}", d); tn = c.lit(n); g = c.lit(gw); qa = c.arr(q)
     ka, va = (c.arr(k), c.arr(v)) if sep else (qa, qa); o = c.out((n, E))
-    c.launch(nm, [tn], [tn, g, qa, ka, va, o]); c.expect(o, ref, 1e-4, 1e-3)
-    c.lines.append(f'  check.file.write.npy value({o[0]}) path("got_{c.name}.npy") mode(always) : {o[1]}')
-    cases.append(c)
-# The flash path owns four 16-query waves and four 16-key fragments per key tile.
-# Boundary counts exercise live/dead lanes and partly filled key and query tiles.
-nm, s = G.attention(64, 16, 1024, 0, 0, 0, 0.125, packed_kv=True); src.append(s)
-pack_nm, pack_src = G.attention_pack_kv_f16(); src.append(pack_src)
-for n in (15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255):
-    for alias in ((False, True) if n == 33 else (False,)):
-        if alias: q = k = v = rng.standard_normal((n, 1024)).astype(np.float32)
-        else: q, k, v = (rng.standard_normal((n, 1024)).astype(np.float32) for _ in range(3))
-        ref = np.concatenate([attn_ref(q[:, h * 64:(h + 1) * 64], k[:, h * 64:(h + 1) * 64],
-                                       v[:, h * 64:(h + 1) * 64], 0.125) for h in range(16)], 1)
-        c = V.Case(f"t_flash64_{n}_{'alias' if alias else 'separate'}", d)
-        tn = c.lit(n); g = c.lit(max(1, n)); qa = c.arr(q)
-        ka, va = (qa, qa) if alias else (c.arr(k), c.arr(v))
-        k16, v16 = c.out((n, 1024), "f16"), c.out((n, 1024), "f16")
-        c.launch(pack_nm, [tn], [tn, ka, va, k16, v16])
-        out = c.out((n, 1024)); c.launch(nm, [tn], [tn, g, qa, k16, v16, out])
-        c.expect(out, ref, 3e-3, 3e-3)
-        c.lines.append(f'  check.file.write.npy value({out[0]}) path("got_{c.name}.npy") mode(always) : {out[1]}')
-        cases.append(c)
+    c.launch(nm, [tn], [tn, g, qa, ka, va, o]); c.expect(o, ref, 1e-4, 1e-3); cases.append(c)
+# attention_seg_wmma in full mode (qseg = kseg = 0): every token sees every key; f16 operands (looser tolerance)
+for D, NH, S, offs, scale, n in [(64, 12, 768, (0, 0, 0), 1.0, 63), (72, 4, 864, (0, 288, 576), 72 ** -0.5, 200), (64, 2, 384, (0, 128, 256), 0.125, 2100)]:
+    sep = offs == (0, 0, 0); nm, s = G.attention_seg_wmma(D, NH, S, scale, 0, 0, OQ=offs[0], OK=offs[1], OV=offs[2]); src.append(s); E = D * NH
+    if sep: q, k, v = (rng.standard_normal((n, S)).astype(np.float32) for _ in range(3))
+    else: q = k = v = rng.standard_normal((n, S)).astype(np.float32)
+    ref = np.concatenate([attn_ref(q[:, offs[0] + h * D: offs[0] + (h + 1) * D], k[:, offs[1] + h * D: offs[1] + (h + 1) * D], v[:, offs[2] + h * D: offs[2] + (h + 1) * D], scale) for h in range(NH)], 1)
+    c = V.Case(f"t_{nm}_{n}", d); tn = c.lit(n); g = c.lit(8); qa = c.arr(q)
+    ka, va = (c.arr(k), c.arr(v)) if sep else (qa, qa); o = c.out((n, E))
+    c.launch(nm, [tn], [tn, g, qa, ka, va, o]); c.expect(o, ref, 2e-2, 2e-2); cases.append(c)
+# attention_pack_kv_f16 + attention_flash64 (choice vision.attn.flash64): four 16-query waves, 64-key tiles; the counts exercise
+# live/dead lanes and partly filled query and key tiles, separate / aliased / fused-qkv buffers; f16 K/V and P (looser tolerance)
+for NH, S, offs, scale, counts in [(16, 1024, (0, 0, 0), 0.125, (15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255)),
+                                   (12, 768, (0, 0, 0), 1.0, (33, 64, 200)), (16, 3072, (0, 1024, 2048), 0.125, (65, 130))
+                                   ] if not __import__("os").environ.get("VISION_TEST_RDNA4") else []:   # gfx11 only (no gfx12 twin)
+    E = 64 * NH; fused = offs != (0, 0, 0)
+    nm, s = G.attention_flash64(NH, S, scale, offs[0]); src.append(s)
+    pack_nm, pack_src = G.attention_pack_kv_f16(E, S, offs[1], offs[2]); src.append(pack_src)
+    for n in counts:
+        for alias in ((False, True) if n == 33 else (False,)):
+            if alias or fused: q = k = v = rng.standard_normal((n, S)).astype(np.float32)
+            else: q, k, v = (rng.standard_normal((n, S)).astype(np.float32) for _ in range(3))
+            ref = np.concatenate([attn_ref(q[:, offs[0] + h * 64:offs[0] + (h + 1) * 64], k[:, offs[1] + h * 64:offs[1] + (h + 1) * 64],
+                                           v[:, offs[2] + h * 64:offs[2] + (h + 1) * 64], scale) for h in range(NH)], 1)
+            c = V.Case(f"t_{nm}_{n}" + ("_alias" if alias else ""), d)
+            tn = c.lit(n); g = c.lit(n); qa = c.arr(q)
+            ka, va = (qa, qa) if alias or fused else (c.arr(k), c.arr(v))
+            k16, v16 = c.out((n, E), "f16"), c.out((n, E), "f16")
+            c.launch(pack_nm, [tn], [tn, ka, va, k16, v16])
+            o = c.out((n, E)); c.launch(nm, [tn], [tn, g, qa, k16, v16, o]); c.expect(o, ref, 3e-3, 3e-3); cases.append(c)
 E = 128; nm, s = G.avgpool(E, 3, math.sqrt(E)); src.append(s); gh, gw = 6, 9; x = rng.standard_normal((gh * gw, E)).astype(np.float32)
 ref = x.reshape(2, 3, 3, 3, E).mean((1, 3)).reshape(-1, E) * math.sqrt(E)
 c = V.Case(f"t_{nm}", d); on = c.lit(6); g = c.lit(gw); tn = c.lit(gh * gw); y = c.out((6, E)); c.launch(nm, [on], [on, g, tn, c.arr(x), y]); c.expect(y, ref, 1e-4, 1e-4); cases.append(c)

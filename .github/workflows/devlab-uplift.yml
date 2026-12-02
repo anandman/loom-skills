@@ -1,0 +1,277 @@
+name: Single-model SDK uplift
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Production model repository (loom-fun/NAME)
+        required: true
+        type: string
+      baseline_revision:
+        description: Published baseline commit (full Git SHA)
+        required: true
+        type: string
+      candidate_sdk:
+        description: Candidate hrx-loom PyPI version (X.Y.Z)
+        required: true
+        type: string
+      gufo_bundle_run:
+        description: Run ID with gufo-bundle artifact for published logits evidence
+        type: string
+      candidate_programs:
+        description: "Optional ORG/NAME@SHA: qualify these published programs, with the kit's program fixes, instead of a rebuild (a card whose generator is outside this repository)"
+        type: string
+      publish:
+        description: Publish a passing candidate or stage and file an issue on failure
+        default: true
+        type: boolean
+      from_run:
+        description: Publish this finished qualify-only run of the same model (no new DevLab measurement; fleet/uplift_reuse.py requires its commit to be a merged PR head)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-uplift-${{ inputs.repo }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: inputs.from_run == ''
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          MODEL_REPO: ${{ inputs.repo }}
+          BASELINE_REVISION: ${{ inputs.baseline_revision }}
+          CANDIDATE_SDK: ${{ inputs.candidate_sdk }}
+          GUFO_RUN: ${{ inputs.gufo_bundle_run }}
+          CANDIDATE_PROGRAMS: ${{ inputs.candidate_programs }}
+          HF_TOKEN: ${{ secrets.HF_LOOM_FACTORY }}
+        run: |
+          bash -n .github/scripts/devlab_uplift.sh
+          bash -n .github/scripts/devlab_perf.sh
+          # Only non-excluded Loom LLM packages are uplifted; a refusal stops here (no DevLab job, no issue).
+          python3 fleet/uplift_eligibility.py "$MODEL_REPO"
+          python3 fleet/uplift_qualify.py plan --repo "$MODEL_REPO" --revision "$BASELINE_REVISION" \
+            --candidate-sdk "$CANDIDATE_SDK" --generator-revision "$GITHUB_SHA" \
+            --gufo-bundle-run "$GUFO_RUN" --candidate-programs "$CANDIDATE_PROGRAMS" --output plan
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("plan/matrix.json", encoding="utf-8") as f:
+              matrix = json.load(f)
+          print("matrix=" + json.dumps(matrix))
+          print("count=" + str(len(matrix["include"])))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uplift-plan
+          path: plan/
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
+
+  qualify:
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: Qualify on ${{ matrix.device }}
+    runs-on: ${{ fromJSON(matrix.labels) }}
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPLIFT_DEVICE: ${{ matrix.device }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: uplift-plan
+          path: plan
+      - name: Prepare work directory
+        run: |
+          work="$GITHUB_WORKSPACE/../devlab-uplift-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$UPLIFT_DEVICE"
+          mkdir -p "$work"
+          echo "WORK=$(realpath "$work")" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        if: matrix.needs_bundle
+        with:
+          name: gufo-bundle
+          run-id: ${{ inputs.gufo_bundle_run }}
+          github-token: ${{ github.token }}
+          path: ${{ env.WORK }}/bundle-download
+      - name: Prepare the pinned logits bundle
+        if: matrix.needs_bundle
+        run: |
+          mkdir -p "$WORK/bundle"
+          tar -xzf "$WORK"/bundle-download/*.tar.gz -C "$WORK/bundle" --strip-components=1
+          echo "GUFO_BUNDLE=$WORK/bundle" >> "$GITHUB_ENV"
+      - name: Run paired correctness and performance qualification
+        run: bash .github/scripts/devlab_uplift.sh "plan/$UPLIFT_DEVICE" result
+      - name: Record a failed runner setup
+        if: failure()
+        run: |
+          if [ ! -s result/qualification.json ] && [ -s "plan/$UPLIFT_DEVICE/request.json" ]; then
+            python3 fleet/uplift_qualify.py collect --plan "plan/$UPLIFT_DEVICE" --job-dir "${WORK:-result}/sdk-uplift" --output result \
+              --failure-summary "DevLab stopped before it could record the qualification. See the failed step in this run." || test -s result/qualification.json
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: uplift-device-${{ matrix.device }}
+          path: result/
+          overwrite: true
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Clean up DevLab work directory
+        if: always() && env.WORK != ''
+        run: rm -rf -- "$WORK"
+
+  combine:
+    needs: [plan, qualify]
+    if: always() && !cancelled() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: uplift-plan
+          path: plan
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.count != '0'
+        continue-on-error: true
+        with:
+          pattern: uplift-device-*
+          path: artifacts
+      - name: Combine the two device qualifications
+        run: |
+          python3 fleet/uplift_qualify.py prepare-results --plan plan --artifacts artifacts --output per-device
+          python3 fleet/uplift_combine.py per-device result
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uplift-result
+          path: result/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  # Publish a finished qualify-only run (the reviewed fix was measured on its PR branch, then merged) instead of a
+  # second DevLab qualification: allowed when the measured commit is the merged PR's head (fleet/uplift_reuse.py).
+  # The card is that measured, reviewed package; changes main gained since then reach it at the next uplift.
+  reuse:
+    if: inputs.from_run != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Require main and a successful devlab-uplift dispatch of this repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM_RUN: ${{ inputs.from_run }}
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::publish a finished run from main only"; exit 1; }
+          [[ "$FROM_RUN" =~ ^[0-9]+$ ]] || { echo "::error::from_run must be a run id"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$FROM_RUN" \
+            --jq 'if .path == ".github/workflows/devlab-uplift.yml" and .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success" then .head_sha else error("not a successful devlab-uplift dispatch") end' > from_sha.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: uplift-result
+          path: result
+          run-id: ${{ inputs.from_run }}
+          github-token: ${{ github.token }}
+      - name: Check that main publishes the measured package
+        env:
+          MODEL_REPO: ${{ inputs.repo }}
+          BASELINE_REVISION: ${{ inputs.baseline_revision }}
+          CANDIDATE_SDK: ${{ inputs.candidate_sdk }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python fleet/uplift_eligibility.py "$MODEL_REPO"
+          # the record's generator commit must be the commit that run executed
+          python - <<'PY'
+          import json, sys
+          record = json.load(open("result/qualification.json"))["generator_revision"]
+          run = open("from_sha.txt").read().strip()
+          sys.exit(0 if record == run else f"the record's generator commit {record} is not the commit run {run} executed")
+          PY
+          python fleet/uplift_reuse.py result --repo "$MODEL_REPO" --revision "$BASELINE_REVISION" --sdk "$CANDIDATE_SDK"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uplift-result
+          path: result/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  publish:
+    needs: [combine, reuse]
+    if: >-
+      always() && !cancelled() && inputs.publish &&
+      (needs.combine.result == 'success' || needs.reuse.result == 'success')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: uplift-result
+          path: result
+      - name: Publish the qualified candidate or record its failure
+        env:
+          HF_TOKEN: ${{ secrets.HF_UPLIFT_PUBLISH || secrets.HF_LOOM_FACTORY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m pip install huggingface_hub gguf jinja2
+          python3 fleet/uplift_publish.py result/qualification.json result/package --report publication.json --execute
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: uplift-publication
+          path: publication.json
+          overwrite: true
+          if-no-files-found: ignore
+          retention-days: 30
+
+  refresh-dashboard:
+    needs: publish
+    if: always() && !cancelled() && needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Refresh the uplift dashboard
+        env:
+          GH_TOKEN: ${{ secrets.LOOM_DEV_ACTIONS_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Set LOOM_DEV_ACTIONS_TOKEN to a token with Actions write access to loom-fun/loom-dev."
+            exit 1
+          fi
+          gh workflow run summaries.yml --repo loom-fun/loom-dev --ref main

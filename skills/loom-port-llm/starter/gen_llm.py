@@ -128,10 +128,14 @@ if _SC:  # sampling sees llama.cpp's logits: softcap * tanh(scale * z / softcap)
                      f"            %sc_cap = scalar.constant {float(_SC)} : f32\n            %sc_v = scalar.mulf %sc_t, %sc_cap : f32\n"
                      f"            view.store %sc_v, %cand_v[%rr] : f32, view<64xf32>")
     SOFTCAP_STORE = f"            %sc_k = scalar.constant {float(_LS) / float(_SC)} : f32\n" + SOFTCAP_STORE
+elif CFG.get("logit_divisor"):   # granite: llama.cpp divides the logits by granite.logit_scale (argmax unaffected)
+    SOFTCAP_STORE = (f"            %ld_k = scalar.constant {1.0 / float(CFG['logit_divisor'])!r} : f32\n            %ld_v = scalar.mulf %best, %ld_k : f32\n"
+                     "            view.store %ld_v, %cand_v[%rr] : f32, view<64xf32>")
 else:
     SOFTCAP_STORE = "            view.store %best, %cand_v[%rr] : f32, view<64xf32>"
 EPS = CFG["rms_eps"]
 QK_NORM = CFG.get("qk_norm", False)
+Q_SCALE = CFG.get("q_scale")              # granite: attention.scale instead of 1/sqrt(head_dim), as a factor on the stored queries (None: 1/sqrt(head_dim))
 # Attention projection biases (qwen2: q, k, v; inspect_gguf.py lists them): g_qk_rope_store adds each as it reads the
 # projection, before the QK norm and RoPE, so every producer (decode matvecs, prefill GEMMs, verify) gets them.
 QKV_BIAS = [p for p in ("q", "k", "v") if p in (CFG.get("attn_bias") or [])]
@@ -1540,6 +1544,13 @@ _EN = """  %squares = vector.mulf %values, %values : vector<32xf32>
   %inverses = vector.splat %inverse : vector<32xf32>
   %normalized = vector.mulf %values, %inverses : vector<32xf32>
 """.replace("{H}", str(H))
+# granite residual_scale: each branch (attention output, FFN output) is scaled before it joins the residual stream; every residual add
+# goes through g_post_add_norm (and the variants derived from its text), so that kernel carries the scale. The fused variants that move
+# the add elsewhere (resid_epi, gen_pstep) are off for such a model.
+RES_SCALE = CFG.get("residual_scale")
+RES_SCALE_ADD = ((f"    %res_scale = scalar.constant {float(RES_SCALE)!r} : f32\n    %res_scale_v = vector.splat %res_scale : vector<32xf32>\n"
+                  "    %r_scaled = vector.mulf %r, %res_scale_v : vector<32xf32>\n    %sum = vector.addf %xv, %r_scaled : vector<32xf32>")
+                 if RES_SCALE else "    %sum = vector.addf %xv, %r : vector<32xf32>")
 _ES = CFG.get("embed_scale")  # e.g. sqrt(hidden) for Gemma
 EMBED_PRE = (_EN if EMBED_NORM else
              (f"  %escale = vector.splat {'%'}escale_s : vector<32xf32>\n  %normalized = vector.mulf %values, %escale : vector<32xf32>\n" if _ES else
@@ -1813,7 +1824,7 @@ kernel.def export("g_post_add_norm") @g_post_add_norm(%tokens: index) {{
     %wp = vector.load %w_post_view[%bl, %c0] : view<{HG}x32xf32> -> vector<32xf32>
 {"    %yn = vector.mulf %yv, %yinvs : vector<32xf32>" if POST_NORM else "    %yn = vector.addf %yv, %zero32 : vector<32xf32>"}
 {"    %r = vector.mulf %yn, %wp : vector<32xf32>" if POST_NORM else "    %r = vector.addf %yn, %zero32 : vector<32xf32>"}
-    %sum = vector.addf %xv, %r : vector<32xf32>
+{RES_SCALE_ADD}
     vector.store %sum, %x_view[%token, %bl, %c0] : vector<32xf32>, view<[%tokens]x{HG}x32xf32>
     scf.yield %sum : vector<32xf32>
   }} else {{
@@ -2243,7 +2254,7 @@ def qg_split(text):
 
 def resid_epi_on():
     """RESID_EPI (choice prefill.fuse.resid_epi): the residual add of whole 256-row epochs in the output GEMM's epilogue (see resid_epi)."""
-    return (os.environ.get("RESID_EPI", "0").strip().lower() not in ("", "0", "false", "no", "off")) and not POST_NORM and not MOE
+    return (os.environ.get("RESID_EPI", "0").strip().lower() not in ("", "0", "false", "no", "off")) and not POST_NORM and not MOE and not RES_SCALE
 
 
 def add_norm_rs(noh):
@@ -2610,6 +2621,9 @@ def fuse_gdn_norm_row_scale(program):
 # and after trunk layer k < n, g_deepstack adds slice k + 1 to the residual of image inputs and renormalizes their h
 # (llama.cpp qwen3vl.cpp: deepstack_out = l_out + inp_embd[(k + 1) * n_embd ...]). Text inputs are untouched.
 DEEPSTACK = int((VISION or {}).get("deepstack") or 0)
+# (trunk layer, slice) pairs: Qwen3-VL adds slice k + 1 after layer k; granite4_vision's deepstack_mapping names its own
+# layers (cfg["vision"]["deepstack_map"]: slice k before layer il, i.e. after layer il - 1; add_vision.py)
+DEEPSTACK_MAP = [tuple(x) for x in (VISION or {}).get("deepstack_map") or [(i, i + 1) for i in range(DEEPSTACK)]]
 if DEEPSTACK:
     NORMS += f"""
 // x[t] += feature slice %level of image input t; h[t] = rmsnorm(x[t]) * w_next (image inputs only).
@@ -2673,12 +2687,12 @@ kernel.def export("g_deepstack") @g_deepstack(%tokens: index) {{
 
 
 def deepstack_wiring(program):
-    """After the closing g_post_add_norm of trunk layers 0 .. DEEPSTACK-1 (it wrote x and h), launch g_deepstack."""
-    for i in range(DEEPSTACK):
+    """After the closing g_post_add_norm of each DEEPSTACK_MAP trunk layer (it wrote x and h), launch g_deepstack with its slice."""
+    for i, level in DEEPSTACK_MAP:
         a = re.search(rf"  // ---- layer {i}[ \n]", program).start(); b = re.search(rf"  // ---- layer {i + 1}[ \n]", program).start()
         m = list(re.finditer(r"  kernel\.launch @g_post_add_norm\[%t\]\(%t, %y, %\w+, %x, (%\w+), %h\) : [^\n]*\n", program[a:b]))[-1]
         at = a + m.end()
-        program = (program[:at] + f"  %ds_level_{i} = index.constant {i + 1} : index\n"
+        program = (program[:at] + f"  %ds_level_{i} = index.constant {level} : index\n"
                    f"  kernel.launch @g_deepstack[%t](%t, %ds_level_{i}, %tokens, %metadata, %info, {m.group(1)}, %x, %h) : [index](index, index, buffer, buffer, buffer, view<{H}xf32>, buffer, buffer)\n"
                    + program[at:])
     return program
@@ -2824,8 +2838,8 @@ def qk_rope(rd=None, theta=None, name="g_qk_rope_store", factors=FREQ_FACTORS, y
     keys/values stored to the paged F16 KV planes: one 256-lane workgroup per
     token. Lane l of a wave owns D/32 of a head's dims: NeoX: l, l+32, ...
     with rotary pairs (d, d + RD/2) over the first RD (rope_dims) dims and the
-    rest passed through; interleaved ("norm", D = 128 only): 4l..4l+3 with
-    pairs (0,1),(2,3). Each pair's angle is computed once for every head. rd / theta / name / factors / yarn:
+    rest passed through; interleaved ("norm", D = 128: 4l..4l+3 with
+    pairs (0,1),(2,3); D = 64: 2l, 2l+1). Each pair's angle is computed once for every head. rd / theta / name / factors / yarn:
     another rotary width, base, kernel name, frequency factors and YaRN block (cfg rope_scaling; None: none) for
     layers with their own RoPE (sliding layers, qk_rope_swa)."""
     rd, theta = rd or RD, theta or THETA
@@ -2838,11 +2852,16 @@ def qk_rope(rd=None, theta=None, name="g_qk_rope_store", factors=FREQ_FACTORS, y
         pairs = [(j, j + half, j) for j in range(half)]
         ln_scale = 2.0 * math.log(theta) / rd   # angle = position * exp(-d * 2 ln(theta) / RD)
     else:
-        assert D == 128 and rd == 128, "interleaved RoPE is implemented for head_dim 128"
-        dims = ["%e0", "%e1", "%e2", "%e3"]
-        dim_defs = "  %c1 = index.constant 1 : index\n  %e0 = index.mul %lane, %c4 : index\n  %e1 = index.add %e0, %c1 : index\n  %e2 = index.add %e0, %c2 : index\n  %e3 = index.add %e0, %c3 : index\n  %f0 = index.mul %lane, %c2 : index\n  %f1 = index.add %f0, %c1 : index\n"
-        freq_idx = ["%f0", "%f1"]; pairs = [(0, 1, 0), (2, 3, 1)]
-        ln_scale = math.log(theta) / 64.0
+        assert D in (64, 128) and rd == D, "interleaved RoPE is implemented for head_dim 64 and 128"
+        if D == 128:
+            dims = ["%e0", "%e1", "%e2", "%e3"]
+            dim_defs = "  %c1 = index.constant 1 : index\n  %e0 = index.mul %lane, %c4 : index\n  %e1 = index.add %e0, %c1 : index\n  %e2 = index.add %e0, %c2 : index\n  %e3 = index.add %e0, %c3 : index\n  %f0 = index.mul %lane, %c2 : index\n  %f1 = index.add %f0, %c1 : index\n"
+            freq_idx = ["%f0", "%f1"]; pairs = [(0, 1, 0), (2, 3, 1)]
+        else:   # head_dim 64: a lane owns the pair (2l, 2l + 1), frequency index l
+            dims = ["%e0", "%e1"]
+            dim_defs = "  %c1 = index.constant 1 : index\n  %e0 = index.mul %lane, %c2 : index\n  %e1 = index.add %e0, %c1 : index\n"
+            freq_idx = ["%lane"]; pairs = [(0, 1, 0)]
+        ln_scale = 2.0 * math.log(theta) / D
     yt = ", ".join(["f32"] * n)
     xs = ", ".join(f"%x{i}" for i in range(n))
     t = [f"""
@@ -2973,8 +2992,12 @@ kernel.def export("{name}") @{name}(%tokens: index) {{
             t.append(f"    %r{i} = scalar.addf %n{i}, %zero_f : f32")
     t.append(f"""    scf.if %is_query {{
       %qh = index.assume %bh [range(%bh, 0, {QH - 1})] : index""")
+    if Q_SCALE:   # the score scale folded into Q (cfg q_scale = attention.scale * sqrt(head_dim)): K is stored as is
+        t.append(f"      %q_scale = scalar.constant {float(Q_SCALE)!r} : f32")
     for i in range(n):
-        t.append(f"      view.store %r{i}, %q_view[%token, %qh, {dims[i]}] : f32, view<[%tokens]x{QH}x{D}xf32>")
+        if Q_SCALE:
+            t.append(f"      %rq{i} = scalar.mulf %r{i}, %q_scale : f32")
+        t.append(f"      view.store %{'rq' if Q_SCALE else 'r'}{i}, %q_view[%token, %qh, {dims[i]}] : f32, view<[%tokens]x{QH}x{D}xf32>")
     t.append(f"""    }} else {{
       scf.if %live {{
         %kh = index.assume %kvh_value [range(%kvh_value, 0, {KVH - 1})] : index
@@ -3275,7 +3298,7 @@ def multi_token_split(text, P, U, T, until=None):
     return text[:a] + k + "\n".join(m) + text[b:]
 
 
-def gqa_split(text, P, S):
+def gqa_split(text, P, S, twin=False):
     """Decode split kernel that loads each key's K and V once for all G query heads of its KV head. The per-head kernel gave
     every query head its own wave (G waves read the same K/V rows through the cache: kv8 reached ~180 GB/s, kv4 ~80). Here
     wave w of workgroup z is split slot k = z * G + w of the same layout (same key range, same 16-key blocks, same
@@ -3283,7 +3306,7 @@ def gqa_split(text, P, S):
     over it. The partial buffers and the combine kernel are unchanged. It has G times fewer waves and G times more work
     per wave, which loses at short context (kv8, nodraft: decode -3 %, 2k -1.5 %, 4 streams -2 %) and wins at long (32k
     +14 %): contexts with fewer than ATTN_GQA_FROM visible keys run the per-head body that stays in the else branch."""
-    U = min(attn_rules.GQA_U, UNROLL)   # keys per block of this body (8: the K/V rows in flight for G heads fit the registers)
+    U = min(attn_rules.gqa_u(twin), UNROLL)   # keys per block of this body (8: the K/V rows in flight for G heads fit the registers)
     a = text.index(f'kernel.def export("{P}_attention_split")')
     b = text.index(f'kernel.def export("{P}_attention_combine")', a)
     k = text[a:b]
@@ -3698,8 +3721,8 @@ kernel.def export("{P}_attention_combine") @{P}_attention_combine(%tokens: index
 """
     gqa_on = P == "g" and attn_rules.gqa(gen_draft.enabled(), seg_tokens(), D, twin) and attn_rules.paged(U) and attn_rules.butterfly(U)
     if gqa_on:
-        text = gqa_split(text, P, S)
-    if P == "g" and attn_rules.multi_token(U, KVH) and (not gqa_on or gen_draft.enabled()):   # nodraft + K/V-once body: no spans
+        text = gqa_split(text, P, S, twin)
+    if P == "g" and attn_rules.multi_token(U, KVH) and (not gqa_on or gen_draft.enabled() or attn_rules.GQA_MT):   # nodraft + K/V-once body: no spans (ATTN_GQA_MT=1: keep it)
         text = multi_token_split(text, P, U, ATTN_MT, attn_rules.ATTN_GQA_FROM - 1 if gqa_on else None)   # gqa body from visible = ATTN_GQA_FROM, i.e. position FROM - 1
     if P == "g" and D == 64 and pa and ILP == 1 and not gqa_on and not attn_rules.multi_token(U, KVH):
         text = full_blocks(text, f"{P}_attention_split", U, twin=twin)
@@ -4663,7 +4686,10 @@ def logits_export():
               f"      %sc_d = scalar.addf %sc_e, %sc_one : f32\n      %sc_q = scalar.divf %sc_two, %sc_d : f32\n      %sc_t = scalar.subf %sc_one, %sc_q : f32\n"
               f"      %sc_cap = scalar.constant {float(_SC)} : f32\n      %sc_v = scalar.mulf %sc_t, %sc_cap : f32\n"
               f"      %in_vocab = index.cmp ult, %column, %vocab : index\n      %value = scf.select %in_vocab, %sc_v, %x : f32\n")
-    value = "%value" if _SC else "%x"
+    if not _SC and CFG.get("logit_divisor"):   # granite: the exported row is the divided logits the sampler's candidates see
+        sc = (f"      %ld_k = scalar.constant {1.0 / float(CFG['logit_divisor'])!r} : f32\n      %ld_v = scalar.mulf %x, %ld_k : f32\n"
+              f"      %in_vocab = index.cmp ult, %column, %vocab : index\n      %value = scf.select %in_vocab, %ld_v, %x : f32\n")
+    value = "%value" if sc else "%x"
     return f"""
 kernel.def export("g_logits_export") @g_logits_export(%spans: index) {{
   %c1 = index.constant 1 : index
@@ -6396,6 +6422,18 @@ if __name__ == "__main__":
             acfg = gen_assist.config(gen_draft.DRAFT["gguf"])
             assert acfg["H"] == H and acfg["vocab"] == V, f"assistant out {acfg['H']} / vocab {acfg['vocab']} != target {H} / {V}"
             AT = acfg["tensors"]
+            # ASSIST_HEAD_Q4=1 / ASSIST_HEAD_Q5=1 (with ASSIST_HEAD_ARGMAX): the assistant's Q8_0 head (token_embd.weight, V x 256) is converted to Q4_0 / Q5_0 at
+            # load (draft_weights.loom on the assistant's root, prep_weights.py) and the proposals' head kernel reads that copy.
+            # Proposals only feed verification, so the rounding changes which drafts are accepted, never the output.
+            _apf = "q4_0" if os.environ.get("ASSIST_HEAD_Q4", "0") == "1" else "q5_0" if os.environ.get("ASSIST_HEAD_Q5", "0") == "1" else None
+            assert not (os.environ.get("ASSIST_HEAD_Q4", "0") == "1" and os.environ.get("ASSIST_HEAD_Q5", "0") == "1"), "ASSIST_HEAD_Q4 and ASSIST_HEAD_Q5 are exclusive"
+            if (_apf and os.environ.get("ASSIST_HEAD_ARGMAX", "0") == "1" and ACT_Q8
+                    and AT["token_embd.weight"]["type"] == "q8_0" and acfg["E"] == 256 and V % 128 == 0):
+                import prep_weights
+                _ape = {"token_embd.weight": ("q8_0", _apf, V * 256 // 32)}
+                open(os.path.join(out_dir, "draft_weights.loom"), "w", newline="\n").write(prep_weights.policy(_ape, "the assistant's head"))
+                AT["token_embd.weight"] = dict(AT["token_embd.weight"], type=_apf, source="q8_0")
+                gfacts["assist_prep"] = _ape
             def asize(name):
                 t = AT[name]
                 n = 1
@@ -6442,7 +6480,10 @@ if __name__ == "__main__":
             spec_kernels += gen_ngram.kernels(gfacts)
         if gen_draft.DRAFT["kind"] == "assist":
             spec_kernels += gen_draft.mtp_kernels(gfacts) + gen_assist.kernels(gfacts)
-    if any(t["type"] == "q5_0" for t in TENS.values()):
+            if "assist_prep" in gfacts:
+                spec_kernels += prep_weights.library({e[:2] for e in gfacts["assist_prep"].values()})
+    if any(t["type"] == "q5_0" for t in TENS.values()) or (gen_draft.enabled() and "assist_prep" in gfacts
+                                                          and any(e[1] == "q5_0" for e in gfacts["assist_prep"].values())):
         COMMON += Q5_0
     if any(t["type"] == "mxfp4" for t in TENS.values()):
         COMMON += MXFP4
@@ -6491,6 +6532,7 @@ if __name__ == "__main__":
     if os.environ.get("GDN_NORM_RS", "1") == "1" and RECUR:
         program, _fused = fuse_gdn_norm_row_scale(program)
         COMMON += _fused
+    assert not (RES_SCALE and os.environ.get("VERIFY_FUSE", "") in ("swq", "swqn", "full")), "residual_scale: the fused verify layers (gen_pstep) add the branch unscaled"
     if os.environ.get("VERIFY_FUSE", "") in ("swq", "swqn", "full") and spec_kernels and USED_MVQ:   # choice decode.verify.fuse (gen_pstep.py): fused layers for 2-4 token epochs
         import gen_pstep
         def _pz_src(name):

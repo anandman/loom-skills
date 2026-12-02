@@ -18,6 +18,7 @@
 | `pick_gguf.py` | Chooses the GGUF in a repo from the headers only (HTTP range read): quant preference, tensor formats the kit supports, and the memory rule (the file must fit twice: a conservative margin, kept until quant choice accounts for the KV pool at full context). |
 | `llama_trace.py` | llama.cpp's intermediate tensors and compute graph for a prompt (`llama-eval-callback`): the spec and the node-by-node reference for a new architecture. |
 | `draft/` | Speculative decoding: `gen_draft.py` (verify stage, device acceptance, GDN capture/replay and the generic replay hook, MTP drafter), `gen_dflash.py` (DFlash/DFlash2 drafters), `gen_assist.py` (Gemma-4 assistant), `gen_ngram.py` (prompt lookup), `build_draft.py` (prepare/storage/control glue), `find_drafter.py`, `tune.py`; see its README. |
+| `qwen4exp/` | The qwen4exp family generator (Flash-Next): build.py hands arch qwen4exp to `gen_qwen4exp.py`, which emits the template programs (`template/`, owned here, translated from hrx-loom-library; `refresh.py`, `SOURCE.json`) with the checkpoint's PLE constants, model.json, memory figures and the hrx-loom 0.3.0 pin; a geometry guard lists what a sibling with other dimensions needs parameterised. Facts: family node `arch/llm/moe/qwen4exp`. |
 | `make_kernel_tests.py`, `run_kernel_tests.sh` | `check.case` unit tests with numpy references (gguf dequantize) on the real tensor shapes: embed, matvecs (every format/K in use), QK-norm + RoPE, the prefill GEMMs (every format/mode in use, 64-, 128- and 256-row kernels), the f16 row scale, the attention chain (q/gate split → RoPE + paged KV store → split-K attention → gated combine), the output head argmax, and the gated delta-net chain on a span that continues a stored state. |
 
 Kernel inventory:
@@ -58,6 +59,8 @@ Kernel inventory:
   Content before a call ends without `content_call_separator`: the template prints it between content and
   calls, so returning it doubled it in the next turn's rendering and broke history reuse (`@content_until`;
   streaming withholds trailing whitespace until it is known not to precede a call).
+  `call_lead` (chat_probe-derived, absent unless needed): framing a template prints before the calls of an assistant turn with
+  EMPTY content (Granite: the content slot's `\n`); `patch_call_lead` in build.py adds it, other packages are unchanged.
 - Reasoning is rendered for assistant turns after the last user message, as the Qwen templates do.
   A new user turn therefore re-renders earlier turns without reasoning; inside a tool loop the previous
   turn is reused entirely (`prompt_tokens_details.cached_tokens`). loom-serve resumes a retained row only
